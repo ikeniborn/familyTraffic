@@ -854,8 +854,12 @@ provision_initial_proxy_user() {
     (
         source "$SCRIPT_DIR_LIB/user_management.sh"
         validate_username "$username" || exit 1
-        local password
-        password=$(generate_proxy_password) || exit 1
+        local password="${FT_INITIAL_PROXY_PASSWORD:-}"
+        if [[ -n "$password" ]]; then
+            validate_proxy_password "$password" || exit 1
+        else
+            password=$(generate_proxy_password) || exit 1
+        fi
         add_user_to_json "$username" "" "$password" "" chrome "" proxy || exit 1
     ) || return 1
     echo "Initial proxy account saved securely. After installation, use: familytraffic show-user $username"
