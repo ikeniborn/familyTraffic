@@ -217,16 +217,28 @@ test_01_port_scanning() {
 
 test_02_password_strength() {
     print_header "SECURITY TEST 2: Password Strength"
-    print_test "Verifying all passwords meet v3.2 security requirements (32 characters)"
+    print_test "Verifying proxy passwords meet policy (>= 16 chars custom, 32-char hex generated)"
 
     if [[ ! -f "$VLESS_BASE_DIR/config/users.json" ]]; then
         print_failure "users.json not found"
         return 1
     fi
 
-    # Get all password lengths
+    # Verify generated password length independently of custom user passwords
+    local generated_sample=""
+    if [[ -f "$VLESS_BASE_DIR/lib/user_management.sh" ]]; then
+        generated_sample=$(bash -c 'source "$1"; generate_proxy_password' _ "$VLESS_BASE_DIR/lib/user_management.sh" 2>/dev/null || true)
+        if [[ "$generated_sample" =~ ^[a-f0-9]{32}$ ]]; then
+            print_success "Generated proxy passwords remain 32-character hexadecimal"
+        else
+            print_failure "Generated proxy password does not match 32-character hexadecimal format"
+            return 1
+        fi
+    fi
+
+    # Get all non-empty proxy password lengths
     local all_lengths
-    all_lengths=$(jq -r '.users[].proxy_password | length' "$VLESS_BASE_DIR/config/users.json" 2>/dev/null)
+    all_lengths=$(jq -r '.users[] | select(.proxy_password != null and .proxy_password != "") | .proxy_password | length' "$VLESS_BASE_DIR/config/users.json" 2>/dev/null)
 
     if [[ -z "$all_lengths" ]]; then
         print_info "No users with proxy passwords found (proxy may be disabled)"
@@ -241,36 +253,38 @@ test_02_password_strength() {
     local max_length
     max_length=$(echo "$all_lengths" | sort -n | tail -1)
     local weak_passwords
-    weak_passwords=$(echo "$all_lengths" | awk '$1 < 32' | wc -l)
+    weak_passwords=$(echo "$all_lengths" | awk '$1 < 16' | wc -l)
 
     print_info "Total users with proxy passwords: $total_users"
     print_info "Password length range: $min_length - $max_length characters"
     echo ""
 
-    # Check minimum requirement (32 characters)
+    # Check minimum requirement (16 characters for custom passwords; 32+ strong)
     if [[ $min_length -ge 32 ]]; then
-        print_success "All passwords meet minimum length requirement (32 characters)"
+        print_success "All passwords meet strong length requirement (>= 32 characters)"
+    elif [[ $min_length -ge 16 ]]; then
+        print_success "All passwords meet minimum length requirement (>= 16 characters)"
     else
-        print_failure "Some passwords are shorter than 32 characters (min: $min_length)"
+        print_failure "Some passwords are shorter than 16 characters (min: $min_length)"
         return 1
     fi
 
     # Check for weak passwords
     if [[ $weak_passwords -gt 0 ]]; then
-        print_failure "$weak_passwords user(s) have weak passwords (< 32 characters)"
+        print_failure "$weak_passwords user(s) have weak passwords (< 16 characters)"
         return 1
     else
         print_success "No weak passwords detected"
     fi
 
-    # Verify password entropy (simple check)
+    # Verify password format
     local sample_password
-    sample_password=$(jq -r '.users[0].proxy_password' "$VLESS_BASE_DIR/config/users.json")
+    sample_password=$(jq -r '[.users[] | select(.proxy_password != null and .proxy_password != "") | .proxy_password][0] // empty' "$VLESS_BASE_DIR/config/users.json")
 
     if [[ "$sample_password" =~ ^[a-f0-9]{32}$ ]]; then
-        print_success "Passwords use hexadecimal format (good entropy)"
+        print_success "Sample password uses 32-character hexadecimal format (high entropy)"
     else
-        print_warning "Passwords may not use optimal format"
+        print_info "Sample password uses custom format (${#sample_password} characters)"
     fi
 
     print_success "Password strength test completed"

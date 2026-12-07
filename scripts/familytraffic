@@ -50,7 +50,8 @@ ${CYAN}Usage:${NC}
   familytraffic <command> [arguments]
 
 ${CYAN}User Management:${NC}
-  add-user <username>       Create a new VPN user
+  add-user <username> [vpn|proxy|both] [--proxy-password-stdin]
+                            Create a new user (prompts to generate or set proxy password)
   remove-user <username>    Remove an existing user
   list-users                List all users
   show-user <username>      Show user details and connection info
@@ -203,11 +204,11 @@ main() {
             check_root
             if [[ $# -eq 0 ]]; then
                 echo -e "${RED}Error: Username required${NC}" >&2
-                echo "Usage: familytraffic add-user <username>" >&2
+                echo "Usage: familytraffic add-user <username> [vpn|proxy|both] [--proxy-password-stdin]" >&2
                 exit 1
             fi
             source_modules
-            [[ $# -le 2 ]] || { echo "Usage: familytraffic add-user <username> [vpn|proxy|both]" >&2; return 1; }
+            [[ $# -le 3 ]] || { echo "Usage: familytraffic add-user <username> [vpn|proxy|both] [--proxy-password-stdin]" >&2; return 1; }
             create_user "$@"
             ;;
 
