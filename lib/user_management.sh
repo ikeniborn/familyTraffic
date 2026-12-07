@@ -2670,13 +2670,21 @@ create_user() (
     exec 201>"$LOCK_FILE" || return 1
     flock -x 201 || return 1
     if user_exists "$username"; then log_error "User already exists"; return 1; fi
-    local work rollback=false
+    local work rollback_users=false rollback_xray=false restore_failed=false
     work=$(mktemp -d) || return 1
     cp -p "$XRAY_CONFIG" "$work/xray.before" && cp -p "$USERS_JSON" "$work/users.before" || return 1
     trap '
-        if [[ $rollback == true ]]; then
-            if ! write_preserving_inode "$work/xray.before" "$XRAY_CONFIG" 600 ||
-                    ! write_preserving_inode "$work/users.before" "$USERS_JSON" || ! reload_xray; then
+        if [[ $rollback_users == true || $rollback_xray == true ]]; then
+            restore_failed=false
+            if [[ $rollback_users == true ]] && ! write_preserving_inode "$work/users.before" "$USERS_JSON"; then
+                restore_failed=true
+            fi
+            if [[ $rollback_xray == true ]]; then
+                if ! write_preserving_inode "$work/xray.before" "$XRAY_CONFIG" 600 || ! reload_xray; then
+                    restore_failed=true
+                fi
+            fi
+            if [[ $restore_failed == true ]]; then
                 log_error "Account activation failed. Recovery files retained in $work"
                 exit 1
             fi
@@ -2684,7 +2692,7 @@ create_user() (
         rm -rf "$work"
     ' EXIT
     # Run schema migration (v5.25) only after all inputs are validated and backups exist
-    rollback=true
+    rollback_users=true
     _FT_USERS_LOCK_HELD=true migrate_users_schema_v525 || return 1
     # Step 4: Create user directory
     local user_dir="${CLIENTS_DIR}/${username}"
@@ -2696,13 +2704,13 @@ create_user() (
     log_success "Created user directory: $user_dir"
 
     # Step 5: Add user to users.json (atomic) with proxy password, shortId, fingerprint, external_proxy_id, connection_type, and MTProxy fields (v6.1)
-    rollback=true
     if ! add_user_to_json "$username" "$uuid" "$proxy_password" "$short_id" "$fingerprint" "$external_proxy_id" "$connection_type" "$mtproxy_secret" "$mtproxy_secret_type" "$mtproxy_domain" locked; then
         # Cleanup on failure
         return 1
     fi
 
     # Step 6: Add client to Xray configuration (VLESS) and shortId to realitySettings (only for vpn or both)
+    rollback_xray=true
     if [[ "$connection_type" == "vpn" || "$connection_type" == "both" ]]; then
         if ! add_client_to_xray "$username" "$uuid" "$short_id"; then
             # Rollback: remove from users.json
@@ -2753,7 +2761,8 @@ create_user() (
 
     # Step 7: Reload Xray
     reload_xray || return 1
-    rollback=false
+    rollback_users=false
+    rollback_xray=false
 
     # Step 8: Display user creation summary
     log_success "User '$username' created successfully!"

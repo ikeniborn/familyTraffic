@@ -232,6 +232,29 @@ JSON
     cmp "$USERS_JSON" "$root/users.before"
 }
 
+@test "create_user migration failure preserves both files without calling reload_xray" {
+    printf '{"users":[{"username":"legacy_user","uuid":"legacy-uuid","proxy_password":"legacy_password_1234"}],"metadata":{}}\n' > "$USERS_JSON"
+    cp "$USERS_JSON" "$root/users.before"
+    cp "$XRAY_CONFIG" "$root/xray.before"
+
+    jq() {
+        if [[ "$*" == *".users |= map("* ]]; then
+            return 2
+        fi
+        command jq "$@"
+    }
+    reload_xray() {
+        echo reloaded >> "$root/reload.calls"
+        return 0
+    }
+
+    run create_user alice proxy --proxy-password-stdin <<< "Restored_Pass_Migration_Fail"
+    [ "$status" -ne 0 ]
+    cmp "$USERS_JSON" "$root/users.before"
+    cmp "$XRAY_CONFIG" "$root/xray.before"
+    [ ! -e "$root/reload.calls" ]
+}
+
 @test "create_user rejects invalid --proxy-password-stdin before migrating legacy users.json" {
     printf '{"users":[{"username":"legacy_user","uuid":"legacy-uuid","proxy_password":"legacy_password_1234"}],"metadata":{}}\n' > "$USERS_JSON"
     local before_xray before_users
