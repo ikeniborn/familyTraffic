@@ -134,7 +134,8 @@ JSON
     local saved_pass
     saved_pass=$(jq -r '.users[] | select(.username == "alice") | .proxy_password' "$USERS_JSON")
     [[ "$saved_pass" =~ ^[a-f0-9]{32}$ ]]
-    ! proxy_config_is_pending "$XRAY_CONFIG"
+    run proxy_config_is_pending "$XRAY_CONFIG"
+    [ "$status" -ne 0 ]
     validate_saved_proxy_accounts "$XRAY_CONFIG" "$USERS_JSON"
     [ "$(cat "$CLIENTS_DIR/alice/http_config.txt")" = "https://alice:${saved_pass}@proxy.example.test:443" ]
     [ "$(cat "$CLIENTS_DIR/alice/socks5_config.txt")" = "socks5s://alice:${saved_pass}@proxy.example.test:1080" ]
@@ -148,7 +149,8 @@ JSON
     local saved_pass
     saved_pass=$(jq -r '.users[] | select(.username == "alice") | .proxy_password' "$USERS_JSON")
     [ "$saved_pass" = "$restored" ]
-    ! proxy_config_is_pending "$XRAY_CONFIG"
+    run proxy_config_is_pending "$XRAY_CONFIG"
+    [ "$status" -ne 0 ]
     validate_saved_proxy_accounts "$XRAY_CONFIG" "$USERS_JSON"
     jq -e --arg pass "$restored" '
         all(.inbounds[] | select(.tag == "http-proxy" or .tag == "socks5-proxy");
@@ -167,16 +169,20 @@ JSON
     local stdout1="$root/stdout1" stderr1="$root/stderr1"
     create_user alice proxy --proxy-password-stdin <<< "$restored1" >"$stdout1" 2>"$stderr1"
     [ "$(jq -r '.users[] | select(.username == "alice") | .proxy_password' "$USERS_JSON")" = "$restored1" ]
-    ! grep -Fq "$restored1" "$stdout1"
-    ! grep -Fq "$restored1" "$stderr1"
+    run grep -Fq "$restored1" "$stdout1"
+    [ "$status" -eq 1 ]
+    run grep -Fq "$restored1" "$stderr1"
+    [ "$status" -eq 1 ]
     grep -Fq "$CLIENTS_DIR/alice/" "$stdout1"
 
     local restored2="RestoredPass_Two-2026"
     local stdout2="$root/stdout2" stderr2="$root/stderr2"
     create_user bob --proxy-password-stdin proxy < <(printf '%s' "$restored2") >"$stdout2" 2>"$stderr2"
     [ "$(jq -r '.users[] | select(.username == "bob") | .proxy_password' "$USERS_JSON")" = "$restored2" ]
-    ! grep -Fq "$restored2" "$stdout2"
-    ! grep -Fq "$restored2" "$stderr2"
+    run grep -Fq "$restored2" "$stdout2"
+    [ "$status" -eq 1 ]
+    run grep -Fq "$restored2" "$stderr2"
+    [ "$status" -eq 1 ]
     validate_saved_proxy_accounts "$XRAY_CONFIG" "$USERS_JSON"
 }
 
@@ -190,7 +196,40 @@ JSON
     create_user alice proxy --proxy-password-stdin <<< "$restored" >/dev/null 2>&1
     [ "$(jq -r '.users[] | select(.username == "alice") | .proxy_password' "$USERS_JSON")" = "$restored" ]
     validate_saved_proxy_accounts "$XRAY_CONFIG" "$USERS_JSON"
-    ! grep -Fq "$restored" "$argv_log"
+    run grep -Fq "$restored" "$argv_log"
+    [ "$status" -eq 1 ]
+}
+
+@test "add_user_to_json preserves users.json byte-for-byte when jq write fails" {
+    printf '{"users":[{"username":"existing_user","uuid":"u-1","connection_type":"proxy","proxy_password":"existing_password_1234"}],"metadata":{}}\n' > "$USERS_JSON"
+    cp "$USERS_JSON" "$root/users.before"
+
+    jq() {
+        if [[ "$*" == *"--rawfile proxy_password"* ]]; then
+            return 2
+        fi
+        command jq "$@"
+    }
+
+    run add_user_to_json alice "" "Restored_Pass_123456" "" randomized "" proxy
+    [ "$status" -ne 0 ]
+    cmp "$USERS_JSON" "$root/users.before"
+}
+
+@test "migrate_users_schema_v525 preserves users.json byte-for-byte when jq write fails" {
+    printf '{"users":[{"username":"legacy_user","uuid":"legacy-uuid","proxy_password":"legacy_password_1234"}],"metadata":{}}\n' > "$USERS_JSON"
+    cp "$USERS_JSON" "$root/users.before"
+
+    jq() {
+        if [[ "$*" == *".users |= map("* ]]; then
+            return 2
+        fi
+        command jq "$@"
+    }
+
+    run migrate_users_schema_v525
+    [ "$status" -ne 0 ]
+    cmp "$USERS_JSON" "$root/users.before"
 }
 
 @test "create_user rejects invalid --proxy-password-stdin before migrating legacy users.json" {
@@ -219,6 +258,19 @@ JSON
     run create_user alice vpn --proxy-password-stdin <<< "ValidPass_12345678"
     [ "$status" -ne 0 ]
     [ ! -e "$root/migrated" ]
+}
+
+@test "create_user --proxy-password-stdin without terminal requires explicit type in both mode" {
+    cp "$USERS_JSON" "$root/users.before"
+    local restored="Restored_NoTTY_Secret_2026"
+    local err_f="$root/notty.err"
+    local rc=0
+    printf '%s\n' "$restored" | FT_SERVICE_MODE=both setsid bash "$PROJECT_ROOT/lib/user_management.sh" create alice --proxy-password-stdin >/dev/null 2>"$err_f" || rc=$?
+    [ "$rc" -ne 0 ]
+    run grep -Fq "unbound variable" "$err_f"
+    [ "$status" -eq 1 ]
+    grep -Fq "Connection type (proxy or both) must be specified explicitly" "$err_f"
+    cmp "$USERS_JSON" "$root/users.before"
 }
 
 @test "create_user both succeeds via CLI with single-line stdin pipe and no controlling terminal" {
@@ -289,8 +341,10 @@ SH
     ' "$USERS_JSON"
     validate_saved_proxy_accounts "$XRAY_CONFIG" "$USERS_JSON"
     jq -e '.inbounds[0].settings.clients | length == 1' "$XRAY_CONFIG"
-    ! grep -Fq "$restored" "$stdout_f"
-    ! grep -Fq "$restored" "$stderr_f"
+    run grep -Fq "$restored" "$stdout_f"
+    [ "$status" -eq 1 ]
+    run grep -Fq "$restored" "$stderr_f"
+    [ "$status" -eq 1 ]
     [ "$(cat "$CLIENTS_DIR/alice/http_config.txt")" = "https://alice:${restored}@proxy.example.test:8118" ]
 }
 

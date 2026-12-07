@@ -69,8 +69,11 @@ printf '%s\n' "$PREVIOUS_PROXY_PASSWORD" | sudo familytraffic add-user alice pro
 ```
 
 When `--proxy-password-stdin` is used, stdin is reserved for the password (other
-prompts read from `/dev/tty` or use defaults when no terminal is attached) and the
-command prints only the saved configuration path without echoing the password.
+prompts read from `/dev/tty`, or use defaults when no terminal is attached; in
+`both` service mode without a terminal, pass `proxy` or `both` explicitly) and
+the command omits the proxy password and proxy URIs from its output, showing the
+saved proxy configuration directory path instead (in `both` mode, VPN/VLESS
+details are still displayed).
 
 A VPN-only user receives no proxy password and leaves the setup lock in place.
 The first proxy-enabled user replaces the private setup credential and removes

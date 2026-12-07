@@ -625,7 +625,7 @@ add_user_to_json() {
         created=$(date -Iseconds)
         created_timestamp=$(date +%s)
 
-        (
+        if ! (
             umask 077
             jq \
                 --arg username "$username" \
@@ -658,17 +658,27 @@ add_user_to_json() {
                         created_timestamp: $created_timestamp
                     }
                 )]' "$USERS_JSON" > "$temp_file" 3< <(printf '%s' "$proxy_password")
-        )
+        ); then
+            log_error "Failed to update users database JSON"
+            rm -f "$temp_file"
+            return 1
+        fi
 
-        # Verify JSON is valid
-        if ! jq empty "$temp_file" 2>/dev/null; then
+        # Verify JSON is non-empty and structurally valid before replacing database
+        if [[ ! -s "$temp_file" ]] || ! jq -e --arg username "$username" '
+            type == "object" and (.users | type == "array") and
+            any(.users[]; .username == $username)
+        ' "$temp_file" >/dev/null 2>&1; then
             log_error "Generated invalid JSON"
             rm -f "$temp_file"
             return 1
         fi
 
         # Write preserving inode (required for Docker bind mounts)
-        write_preserving_inode "$temp_file" "$USERS_JSON" || return 1
+        if ! write_preserving_inode "$temp_file" "$USERS_JSON"; then
+            rm -f "$temp_file"
+            return 1
+        fi
 
         # Set proper permissions
         chmod 600 "$USERS_JSON"
@@ -2083,36 +2093,50 @@ migrate_users_schema_v525() {
 
     # Atomic update with exclusive lock
     (
-        # Acquire exclusive lock
-        flock -x 200
+        # Acquire exclusive lock unless caller already holds it
+        if [[ "${_FT_USERS_LOCK_HELD:-false}" != true ]]; then flock -x 200 || return 1; fi
 
         # Create temporary file
         local temp_file="${USERS_JSON}.tmp.$$"
 
         # Add connection_type="both" to all users missing this field
-        jq '.users |= map(
-            if .connection_type == null then
-                . + {"connection_type": "both"}
-            else
-                .
-            end
-        )' "$USERS_JSON" > "$temp_file"
+        if ! (
+            umask 077
+            jq '.users |= map(
+                if .connection_type == null then
+                    . + {"connection_type": "both"}
+                else
+                    .
+                end
+            )' "$USERS_JSON" > "$temp_file"
+        ); then
+            log_error "Failed to generate migrated users database JSON"
+            rm -f "$temp_file"
+            return 1
+        fi
 
-        # Verify JSON is valid
-        if ! jq empty "$temp_file" 2>/dev/null; then
+        # Verify JSON is non-empty and structurally valid before replacing database
+        if [[ ! -s "$temp_file" ]] || ! jq -e --slurpfile orig "$USERS_JSON" '
+            type == "object" and (.users | type == "array") and
+            (.users | length == ($orig[0].users | length)) and
+            all(.users[]; .connection_type != null)
+        ' "$temp_file" >/dev/null 2>&1; then
             log_error "Generated invalid JSON during migration"
             rm -f "$temp_file"
             return 1
         fi
 
         # Write preserving inode (required for Docker bind mounts)
-        write_preserving_inode "$temp_file" "$USERS_JSON"
+        if ! write_preserving_inode "$temp_file" "$USERS_JSON"; then
+            rm -f "$temp_file"
+            return 1
+        fi
 
         # Set proper permissions
         chmod 600 "$USERS_JSON"
         chown root:root "$USERS_JSON" 2>/dev/null || true
 
-    ) 200>"$LOCK_FILE"
+    ) 200>"$LOCK_FILE" || return 1
 
     log_success "Schema migration completed: $missing_count user(s) updated with connection_type=both"
     return 0
@@ -2227,10 +2251,12 @@ select_connection_type() {
     echo "     └─ Максимальная гибкость использования" >&2
     echo "" >&2
 
-    local choice
+    local choice=""
     while true; do
         # Читаем ввод пользователя (stderr для промпта)
-        read -r -p "Ваш выбор [1-3]: " choice </dev/tty
+        if ! read -r -p "Ваш выбор [1-3]: " choice </dev/tty; then
+            return 1
+        fi
 
         case "$choice" in
             1)
@@ -2337,6 +2363,11 @@ create_user() (
 
     if [[ "$proxy_password_stdin" == true && ( "$connection_type" == "vpn" || "${FT_SERVICE_MODE:-both}" == "vpn" ) ]]; then
         log_error "Proxy password cannot be specified for VPN-only user"
+        return 1
+    fi
+
+    if [[ "$proxy_password_stdin" == true && -z "$connection_type" && "${FT_SERVICE_MODE:-both}" == "both" ]] && ! (: </dev/tty) 2>/dev/null; then
+        log_error "Connection type (proxy or both) must be specified explicitly when using --proxy-password-stdin without a terminal"
         return 1
     fi
 
@@ -2636,9 +2667,6 @@ create_user() (
         done
     fi
 
-    # Run schema migration (v5.25) only after all inputs are validated
-    migrate_users_schema_v525 || return 1
-
     exec 201>"$LOCK_FILE" || return 1
     flock -x 201 || return 1
     if user_exists "$username"; then log_error "User already exists"; return 1; fi
@@ -2655,6 +2683,9 @@ create_user() (
         fi
         rm -rf "$work"
     ' EXIT
+    # Run schema migration (v5.25) only after all inputs are validated and backups exist
+    rollback=true
+    _FT_USERS_LOCK_HELD=true migrate_users_schema_v525 || return 1
     # Step 4: Create user directory
     local user_dir="${CLIENTS_DIR}/${username}"
     if ! mkdir -p "$user_dir"; then
