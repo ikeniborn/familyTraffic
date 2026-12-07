@@ -186,6 +186,135 @@ generate_proxy_password() {
     openssl rand -hex 16
 }
 
+# =============================================================================
+# FUNCTION: validate_proxy_password
+# =============================================================================
+# Description:
+#   Validate a user-supplied proxy password for SOCKS5/HTTP authentication and
+#   URI/config export safety.
+#
+# Arguments:
+#   $1 - password
+#
+# Returns:
+#   0 - Valid password
+#   1 - Invalid password
+# =============================================================================
+validate_proxy_password() {
+    local password="${1-}"
+    local allowed_re='^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-]+$'
+
+    if [[ -z "$password" ]]; then
+        log_error "Proxy password cannot be empty"
+        return 1
+    fi
+
+    if [[ ${#password} -lt 16 ]] || [[ ${#password} -gt 128 ]]; then
+        log_error "Proxy password must be 16-128 characters long"
+        return 1
+    fi
+
+    if ! [[ "$password" =~ $allowed_re ]]; then
+        log_error "Proxy password can only contain ASCII letters, digits, '.', '_', '+', and '-'"
+        return 1
+    fi
+
+    return 0
+}
+
+# =============================================================================
+# FUNCTION: select_proxy_password
+# =============================================================================
+# Description:
+#   Interactively choose between generating a new random proxy password
+#   (default) or specifying a custom password (e.g. restoring a previous
+#   password on a new server).
+#   Prompts and logs are written to stderr; stdout emits only the password.
+#
+# Arguments: None
+#
+# Returns:
+#   Stdout: Selected or generated proxy password
+#   Exit:   0 on success, 1 on failure or cancellation
+# =============================================================================
+select_proxy_password() {
+    echo "" >&2
+    log_info "Proxy password configuration:" >&2
+    echo "  1) Generate new random password (default)" >&2
+    echo "  2) Specify custom password (e.g. restore previous proxy password)" >&2
+    echo "" >&2
+
+    local choice=""
+    local first_attempt=true
+    while true; do
+        if ! read -r -p "Enter choice [1-2, default: 1]: " choice; then
+            if [[ ! -t 0 && "$first_attempt" == true ]]; then
+                choice="1"
+            else
+                echo "" >&2
+                log_error "Proxy password selection cancelled"
+                return 1
+            fi
+        fi
+        first_attempt=false
+
+        if [[ -z "$choice" ]]; then
+            choice="1"
+        fi
+
+        case "$choice" in
+            1)
+                local generated_password
+                generated_password=$(generate_proxy_password)
+                if [[ -z "$generated_password" ]]; then
+                    log_error "Failed to generate proxy password"
+                    return 1
+                fi
+                log_success "Generated proxy password: $generated_password" >&2
+                printf '%s\n' "$generated_password"
+                return 0
+                ;;
+            2)
+                echo "" >&2
+                echo "  Allowed: 16-128 ASCII characters (letters, digits, '.', '_', '+', '-')" >&2
+                local custom_password=""
+                local confirm_password=""
+                while true; do
+                    if ! IFS= read -r -s -p "Enter proxy password: " custom_password; then
+                        echo "" >&2
+                        log_error "Proxy password input cancelled"
+                        return 1
+                    fi
+                    echo "" >&2
+
+                    if ! validate_proxy_password "$custom_password"; then
+                        continue
+                    fi
+
+                    if ! IFS= read -r -s -p "Confirm proxy password: " confirm_password; then
+                        echo "" >&2
+                        log_error "Proxy password confirmation cancelled"
+                        return 1
+                    fi
+                    echo "" >&2
+
+                    if [[ "$custom_password" != "$confirm_password" ]]; then
+                        log_error "Proxy passwords do not match. Please try again"
+                        continue
+                    fi
+
+                    log_success "Using custom proxy password" >&2
+                    printf '%s\n' "$custom_password"
+                    return 0
+                done
+                ;;
+            *)
+                log_error "Invalid choice. Please enter 1 or 2"
+                ;;
+        esac
+    done
+}
+
 # ============================================================================
 # Username Validation
 # ============================================================================
@@ -491,63 +620,65 @@ add_user_to_json() {
         # Create temporary file in same directory (atomic mv requires same filesystem)
         local temp_file="${USERS_JSON}.tmp.$$"
 
-        # Build user object based on provided parameters (single line for jq --argjson)
-        local user_obj
-        user_obj="{\"username\":\"$username\",\"uuid\":\"$uuid\""
+        # Build and append user object safely with jq --arg; pass proxy_password via private fd
+        local created created_timestamp
+        created=$(date -Iseconds)
+        created_timestamp=$(date +%s)
 
-        # Add shortId if provided (v1.2 schema - per-user shortIds)
-        if [[ -n "$short_id" ]]; then
-            user_obj+=",\"shortId\":\"$short_id\""
+        if ! (
+            umask 077
+            jq \
+                --arg username "$username" \
+                --arg uuid "$uuid" \
+                --arg short_id "$short_id" \
+                --rawfile proxy_password /dev/fd/3 \
+                --arg fingerprint "$fingerprint" \
+                --arg external_proxy_id "$external_proxy_id" \
+                --arg connection_type "$connection_type" \
+                --arg mtproxy_secret "$mtproxy_secret" \
+                --arg mtproxy_secret_type "$mtproxy_secret_type" \
+                --arg mtproxy_domain "$mtproxy_domain" \
+                --arg created "$created" \
+                --argjson created_timestamp "$created_timestamp" \
+                '.users += [(
+                    {
+                        username: $username,
+                        uuid: $uuid
+                    }
+                    + (if $short_id != "" then {shortId: $short_id} else {} end)
+                    + (if $proxy_password != "" then {proxy_password: $proxy_password} else {} end)
+                    + {
+                        fingerprint: $fingerprint,
+                        external_proxy_id: (if $external_proxy_id != "" then $external_proxy_id else null end),
+                        connection_type: $connection_type,
+                        mtproxy_secret: (if $mtproxy_secret != "" then $mtproxy_secret else null end),
+                        mtproxy_secret_type: (if $mtproxy_secret != "" then $mtproxy_secret_type else null end),
+                        mtproxy_domain: (if $mtproxy_secret != "" and $mtproxy_domain != "" then $mtproxy_domain else null end),
+                        created: $created,
+                        created_timestamp: $created_timestamp
+                    }
+                )]' "$USERS_JSON" > "$temp_file" 3< <(printf '%s' "$proxy_password")
+        ); then
+            log_error "Failed to update users database JSON"
+            rm -f "$temp_file"
+            return 1
         fi
 
-        # Add proxy_password if provided
-        if [[ -n "$proxy_password" ]]; then
-            user_obj+=",\"proxy_password\":\"$proxy_password\""
-        fi
-
-        # Add fingerprint (v1.3 schema - TLS fingerprint for client configuration)
-        user_obj+=",\"fingerprint\":\"$fingerprint\""
-
-        # Add external_proxy_id if provided (v5.24 schema - per-user external proxy routing)
-        if [[ -n "$external_proxy_id" ]]; then
-            user_obj+=",\"external_proxy_id\":\"$external_proxy_id\""
-        else
-            user_obj+=",\"external_proxy_id\":null"
-        fi
-
-        # Add connection_type (v5.25 schema - per-user connection type: vpn|proxy|both)
-        user_obj+=",\"connection_type\":\"$connection_type\""
-
-        # Add MTProxy fields (v6.1 schema - per-user MTProxy secret)
-        if [[ -n "$mtproxy_secret" ]]; then
-            user_obj+=",\"mtproxy_secret\":\"$mtproxy_secret\""
-            user_obj+=",\"mtproxy_secret_type\":\"$mtproxy_secret_type\""
-            if [[ -n "$mtproxy_domain" ]]; then
-                user_obj+=",\"mtproxy_domain\":\"$mtproxy_domain\""
-            else
-                user_obj+=",\"mtproxy_domain\":null"
-            fi
-        else
-            user_obj+=",\"mtproxy_secret\":null"
-            user_obj+=",\"mtproxy_secret_type\":null"
-            user_obj+=",\"mtproxy_domain\":null"
-        fi
-
-        # Add timestamps
-        user_obj+=",\"created\":\"$(date -Iseconds)\",\"created_timestamp\":$(date +%s)}"
-
-        # Add user to JSON
-        jq --argjson user "$user_obj" '.users += [$user]' "$USERS_JSON" > "$temp_file"
-
-        # Verify JSON is valid
-        if ! jq empty "$temp_file" 2>/dev/null; then
+        # Verify JSON is non-empty and structurally valid before replacing database
+        if [[ ! -s "$temp_file" ]] || ! jq -e --arg username "$username" '
+            type == "object" and (.users | type == "array") and
+            any(.users[]; .username == $username)
+        ' "$temp_file" >/dev/null 2>&1; then
             log_error "Generated invalid JSON"
             rm -f "$temp_file"
             return 1
         fi
 
         # Write preserving inode (required for Docker bind mounts)
-        write_preserving_inode "$temp_file" "$USERS_JSON" || return 1
+        if ! write_preserving_inode "$temp_file" "$USERS_JSON"; then
+            rm -f "$temp_file"
+            return 1
+        fi
 
         # Set proper permissions
         chmod 600 "$USERS_JSON"
@@ -1069,11 +1200,11 @@ update_proxy_accounts() {
     local stage pending=false
     stage=$(mktemp) || return 1
     if proxy_config_is_pending "$XRAY_CONFIG"; then pending=true; fi
-    if ! jq --arg name "$username" --arg pass "$proxy_password" --argjson pending "$pending" '
+    if ! jq --arg name "$username" --rawfile pass /dev/fd/3 --argjson pending "$pending" '
         if $pending then .routing.rules |= .[1:] else . end |
         (.inbounds[] | select(.tag == "http-proxy" or .tag == "socks5-proxy") | .settings.accounts) |=
         (map(select(.user != "@ft-unprovisioned" and .user != $name)) + [{user:$name, pass:$pass}])
-    ' "$XRAY_CONFIG" > "$stage" || ! validate_proxy_auth_config "$stage" ||
+    ' "$XRAY_CONFIG" > "$stage" 3< <(printf '%s' "$proxy_password") || ! validate_proxy_auth_config "$stage" ||
         ! write_preserving_inode "$stage" "$XRAY_CONFIG" 600; then
         rm -f "$stage"
         return 1
@@ -1294,7 +1425,7 @@ show_proxy_credentials() {
     echo ""
     echo "VSCode (settings.json):"
     echo "  \"http.proxy\": \"${http_scheme}://${http_authority}\","
-    echo "  \"http.proxyAuthorization\": \"$(echo -n "${username}:${proxy_password}" | base64)\""
+    echo "  \"http.proxyAuthorization\": \"Basic $(printf '%s:%s' "$username" "$proxy_password" | base64 | tr -d '\n')\""
     echo "═══════════════════════════════════════════════════════"
     echo ""
 
@@ -1345,7 +1476,7 @@ reset_proxy_password() (
     local work
     work=$(mktemp -d) || return 1
     cp -p "$XRAY_CONFIG" "$work/xray.before" && cp -p "$USERS_JSON" "$work/users.before" || return 1
-    jq --arg name "$username" --arg pass "$new_password"         '(.users[] | select(.username == $name).proxy_password) = $pass' "$USERS_JSON" > "$work/users.next" || return 1
+    jq --arg name "$username" --rawfile pass /dev/fd/3 '(.users[] | select(.username == $name).proxy_password) = $pass' "$USERS_JSON" > "$work/users.next" 3< <(printf '%s' "$new_password") || return 1
     if ! update_proxy_accounts "$username" "$new_password" || ! reload_xray ||
             ! write_preserving_inode "$work/users.next" "$USERS_JSON"; then
         if write_preserving_inode "$work/xray.before" "$XRAY_CONFIG" 600 &&
@@ -1574,14 +1705,14 @@ export_vscode_config() {
     # Generate base64 encoded credentials for VSCode proxyAuthorization
     # VSCode does not support credentials in http.proxy URL, requires separate auth header
     local auth_base64
-    auth_base64=$(echo -n "${username}:${password}" | base64)
+    auth_base64=$(printf '%s:%s' "$username" "$password" | base64 | tr -d '\n')
 
     # Write VSCode settings JSON with HTTP proxy and base64 auth
     # Note: Using HTTP proxy (port 8118) instead of SOCKS5 for better VSCode compatibility
     cat > "$output_dir/vscode_settings.json" <<EOF
 {
   "http.proxy": "${proxy_url}",
-  "http.proxyAuthorization": "${auth_base64}",
+  "http.proxyAuthorization": "Basic ${auth_base64}",
   "http.proxyStrictSSL": ${strict_ssl},
   "http.proxySupport": "on"
 }
@@ -1962,36 +2093,50 @@ migrate_users_schema_v525() {
 
     # Atomic update with exclusive lock
     (
-        # Acquire exclusive lock
-        flock -x 200
+        # Acquire exclusive lock unless caller already holds it
+        if [[ "${_FT_USERS_LOCK_HELD:-false}" != true ]]; then flock -x 200 || return 1; fi
 
         # Create temporary file
         local temp_file="${USERS_JSON}.tmp.$$"
 
         # Add connection_type="both" to all users missing this field
-        jq '.users |= map(
-            if .connection_type == null then
-                . + {"connection_type": "both"}
-            else
-                .
-            end
-        )' "$USERS_JSON" > "$temp_file"
+        if ! (
+            umask 077
+            jq '.users |= map(
+                if .connection_type == null then
+                    . + {"connection_type": "both"}
+                else
+                    .
+                end
+            )' "$USERS_JSON" > "$temp_file"
+        ); then
+            log_error "Failed to generate migrated users database JSON"
+            rm -f "$temp_file"
+            return 1
+        fi
 
-        # Verify JSON is valid
-        if ! jq empty "$temp_file" 2>/dev/null; then
+        # Verify JSON is non-empty and structurally valid before replacing database
+        if [[ ! -s "$temp_file" ]] || ! jq -e --slurpfile orig "$USERS_JSON" '
+            type == "object" and (.users | type == "array") and
+            (.users | length == ($orig[0].users | length)) and
+            all(.users[]; .connection_type != null)
+        ' "$temp_file" >/dev/null 2>&1; then
             log_error "Generated invalid JSON during migration"
             rm -f "$temp_file"
             return 1
         fi
 
         # Write preserving inode (required for Docker bind mounts)
-        write_preserving_inode "$temp_file" "$USERS_JSON"
+        if ! write_preserving_inode "$temp_file" "$USERS_JSON"; then
+            rm -f "$temp_file"
+            return 1
+        fi
 
         # Set proper permissions
         chmod 600 "$USERS_JSON"
         chown root:root "$USERS_JSON" 2>/dev/null || true
 
-    ) 200>"$LOCK_FILE"
+    ) 200>"$LOCK_FILE" || return 1
 
     log_success "Schema migration completed: $missing_count user(s) updated with connection_type=both"
     return 0
@@ -2106,10 +2251,12 @@ select_connection_type() {
     echo "     └─ Максимальная гибкость использования" >&2
     echo "" >&2
 
-    local choice
+    local choice=""
     while true; do
         # Читаем ввод пользователя (stderr для промпта)
-        read -r -p "Ваш выбор [1-3]: " choice </dev/tty
+        if ! read -r -p "Ваш выбор [1-3]: " choice </dev/tty; then
+            return 1
+        fi
 
         case "$choice" in
             1)
@@ -2136,22 +2283,93 @@ select_connection_type() {
 # TASK-6.1: User Creation Workflow
 # ============================================================================
 
-create_user() (
-    local username="$1"
+# Read an interactive prompt during create_user().
+# When stdin is reserved (e.g. --proxy-password-stdin), prompt on /dev/tty if a
+# controlling terminal is available; otherwise apply the caller's default value.
+_read_create_user_prompt() {
+    local prompt="$1"
+    local out_var="$2"
+    local default_val="$3"
+    local stdin_reserved="$4"
+    local reply=""
 
-    local connection_type=${2-}
-    if [[ -n $connection_type ]]; then
-        case "$connection_type" in
-            vpn|proxy|both) ;;
-            *) log_error "Unknown connection type: $connection_type"; return 1 ;;
-        esac
-        if [[ ${FT_SERVICE_MODE:-both} != both && $connection_type != "$FT_SERVICE_MODE" ]]; then
-            log_error "Connection type $connection_type is unavailable in $FT_SERVICE_MODE mode"
-            return 1
+    if [[ "$stdin_reserved" == true ]]; then
+        if (: </dev/tty) 2>/dev/null; then
+            if ! read -r -p "$prompt" reply </dev/tty; then
+                return 1
+            fi
+        else
+            reply="$default_val"
+        fi
+    else
+        if ! read -r -p "$prompt" reply; then
+            if [[ ! -t 0 ]]; then
+                reply="$default_val"
+            else
+                return 1
+            fi
         fi
     fi
-    # Run schema migration (v5.25)
-    migrate_users_schema_v525
+
+    if [[ -z "$reply" ]]; then
+        reply="$default_val"
+    fi
+    printf -v "$out_var" '%s' "$reply"
+    return 0
+}
+
+create_user() (
+    local username="${1-}"
+    if [[ -z "$username" ]]; then
+        log_error "Username is required"
+        return 1
+    fi
+    shift
+
+    local connection_type=""
+    local proxy_password_stdin=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --proxy-password-stdin)
+                proxy_password_stdin=true
+                ;;
+            vpn|proxy|both)
+                if [[ -n "$connection_type" ]]; then
+                    log_error "Connection type specified more than once: $1"
+                    return 1
+                fi
+                connection_type="$1"
+                ;;
+            -*)
+                log_error "Unknown option: $1"
+                return 1
+                ;;
+            *)
+                if [[ -z "$connection_type" ]]; then
+                    log_error "Unknown connection type: $1"
+                    return 1
+                fi
+                log_error "Unexpected argument: $1"
+                return 1
+                ;;
+        esac
+        shift
+    done
+
+    if [[ -n "$connection_type" && "${FT_SERVICE_MODE:-both}" != both && "$connection_type" != "$FT_SERVICE_MODE" ]]; then
+        log_error "Connection type $connection_type is unavailable in $FT_SERVICE_MODE mode"
+        return 1
+    fi
+
+    if [[ "$proxy_password_stdin" == true && ( "$connection_type" == "vpn" || "${FT_SERVICE_MODE:-both}" == "vpn" ) ]]; then
+        log_error "Proxy password cannot be specified for VPN-only user"
+        return 1
+    fi
+
+    if [[ "$proxy_password_stdin" == true && -z "$connection_type" && "${FT_SERVICE_MODE:-both}" == "both" ]] && ! (: </dev/tty) 2>/dev/null; then
+        log_error "Connection type (proxy or both) must be specified explicitly when using --proxy-password-stdin without a terminal"
+        return 1
+    fi
 
     echo ""
     log_info "Creating new VPN user: $username"
@@ -2174,6 +2392,10 @@ create_user() (
     fi
     if [[ -z "$connection_type" ]]; then
         log_error "Failed to select connection type"
+        return 1
+    fi
+    if [[ "$proxy_password_stdin" == true && "$connection_type" == "vpn" ]]; then
+        log_error "Proxy password cannot be specified for VPN-only user"
         return 1
     fi
 
@@ -2206,15 +2428,21 @@ create_user() (
         log_success "Generated shortId: $short_id"
     fi
 
-    # Step 3.5: Generate proxy password (TASK-11.1, only for proxy or both)
+    # Step 3.5: Configure proxy password (TASK-11.1, only for proxy or both)
     local proxy_password=""
     if [[ "$connection_type" == "proxy" || "$connection_type" == "both" ]]; then
-        proxy_password=$(generate_proxy_password)
-        if [[ -z "$proxy_password" ]]; then
-            log_error "Failed to generate proxy password"
-            return 1
+        if [[ "$proxy_password_stdin" == true ]]; then
+            if ! IFS= read -r proxy_password && [[ -z "$proxy_password" ]]; then
+                log_error "Failed to read proxy password from stdin"
+                return 1
+            fi
+            if ! validate_proxy_password "$proxy_password"; then
+                return 1
+            fi
+            log_success "Using custom proxy password from stdin"
+        else
+            proxy_password=$(select_proxy_password) || return 1
         fi
-        log_success "Generated proxy password: $proxy_password"
     fi
 
     # Step 3.6: Select TLS fingerprint for device type (only for vpn or both)
@@ -2232,12 +2460,7 @@ create_user() (
         local fingerprint_choice
 
         while true; do
-            read -r -p "Enter choice [1-4, default: 1]: " fingerprint_choice
-
-            # Default to 1 if empty
-            if [[ -z "$fingerprint_choice" ]]; then
-                fingerprint_choice="1"
-            fi
+            _read_create_user_prompt "Enter choice [1-4, default: 1]: " fingerprint_choice "1" "$proxy_password_stdin" || return 1
 
             case "$fingerprint_choice" in
                 1)
@@ -2291,12 +2514,7 @@ create_user() (
 
                 local proxy_choice
                 while true; do
-                    read -r -p "Enter proxy ID or 'none' [default: none]: " proxy_choice
-
-                    # Default to none if empty
-                    if [[ -z "$proxy_choice" ]]; then
-                        proxy_choice="none"
-                    fi
+                    _read_create_user_prompt "Enter proxy ID or 'none' [default: none]: " proxy_choice "none" "$proxy_password_stdin" || return 1
 
                     if [[ "$proxy_choice" == "none" ]]; then
                         log_success "Selected: Direct routing (no external proxy)"
@@ -2355,12 +2573,7 @@ create_user() (
     if [[ "$mtproxy_available" == "true" ]]; then
         local mtproxy_choice
         while true; do
-            read -r -p "Generate MTProxy secret? (y/n) [default: n]: " mtproxy_choice
-
-            # Default to no if empty
-            if [[ -z "$mtproxy_choice" ]]; then
-                mtproxy_choice="n"
-            fi
+            _read_create_user_prompt "Generate MTProxy secret? (y/n) [default: n]: " mtproxy_choice "n" "$proxy_password_stdin" || return 1
 
             if [[ "$mtproxy_choice" =~ ^[Yy]$ ]]; then
                 # Select secret type
@@ -2373,12 +2586,7 @@ create_user() (
 
                 local secret_type_choice
                 while true; do
-                    read -r -p "Enter choice [1-3, default: 2]: " secret_type_choice
-
-                    # Default to 2 (dd-type)
-                    if [[ -z "$secret_type_choice" ]]; then
-                        secret_type_choice="2"
-                    fi
+                    _read_create_user_prompt "Enter choice [1-3, default: 2]: " secret_type_choice "2" "$proxy_password_stdin" || return 1
 
                     case "$secret_type_choice" in
                         1)
@@ -2400,10 +2608,11 @@ create_user() (
                             echo "  Recommended domains: www.google.com, www.cloudflare.com, www.bing.com"
                             echo ""
                             while true; do
-                                read -r -p "Enter domain for fake-TLS (e.g., www.google.com): " mtproxy_domain
+                                _read_create_user_prompt "Enter domain for fake-TLS (e.g., www.google.com): " mtproxy_domain "" "$proxy_password_stdin" || return 1
 
                                 if [[ -z "$mtproxy_domain" ]]; then
                                     log_error "Domain is required for ee-type secrets"
+                                    [[ "$proxy_password_stdin" == true ]] && ! (: </dev/tty) 2>/dev/null && return 1
                                     continue
                                 fi
 
@@ -2461,19 +2670,30 @@ create_user() (
     exec 201>"$LOCK_FILE" || return 1
     flock -x 201 || return 1
     if user_exists "$username"; then log_error "User already exists"; return 1; fi
-    local work rollback=false
+    local work rollback_users=false rollback_xray=false restore_failed=false
     work=$(mktemp -d) || return 1
     cp -p "$XRAY_CONFIG" "$work/xray.before" && cp -p "$USERS_JSON" "$work/users.before" || return 1
     trap '
-        if [[ $rollback == true ]]; then
-            if ! write_preserving_inode "$work/xray.before" "$XRAY_CONFIG" 600 ||
-                    ! write_preserving_inode "$work/users.before" "$USERS_JSON" || ! reload_xray; then
+        if [[ $rollback_users == true || $rollback_xray == true ]]; then
+            restore_failed=false
+            if [[ $rollback_users == true ]] && ! write_preserving_inode "$work/users.before" "$USERS_JSON"; then
+                restore_failed=true
+            fi
+            if [[ $rollback_xray == true ]]; then
+                if ! write_preserving_inode "$work/xray.before" "$XRAY_CONFIG" 600 || ! reload_xray; then
+                    restore_failed=true
+                fi
+            fi
+            if [[ $restore_failed == true ]]; then
                 log_error "Account activation failed. Recovery files retained in $work"
                 exit 1
             fi
         fi
         rm -rf "$work"
     ' EXIT
+    # Run schema migration (v5.25) only after all inputs are validated and backups exist
+    rollback_users=true
+    _FT_USERS_LOCK_HELD=true migrate_users_schema_v525 || return 1
     # Step 4: Create user directory
     local user_dir="${CLIENTS_DIR}/${username}"
     if ! mkdir -p "$user_dir"; then
@@ -2484,13 +2704,13 @@ create_user() (
     log_success "Created user directory: $user_dir"
 
     # Step 5: Add user to users.json (atomic) with proxy password, shortId, fingerprint, external_proxy_id, connection_type, and MTProxy fields (v6.1)
-    rollback=true
     if ! add_user_to_json "$username" "$uuid" "$proxy_password" "$short_id" "$fingerprint" "$external_proxy_id" "$connection_type" "$mtproxy_secret" "$mtproxy_secret_type" "$mtproxy_domain" locked; then
         # Cleanup on failure
         return 1
     fi
 
     # Step 6: Add client to Xray configuration (VLESS) and shortId to realitySettings (only for vpn or both)
+    rollback_xray=true
     if [[ "$connection_type" == "vpn" || "$connection_type" == "both" ]]; then
         if ! add_client_to_xray "$username" "$uuid" "$short_id"; then
             # Rollback: remove from users.json
@@ -2541,7 +2761,8 @@ create_user() (
 
     # Step 7: Reload Xray
     reload_xray || return 1
-    rollback=false
+    rollback_users=false
+    rollback_xray=false
 
     # Step 8: Display user creation summary
     log_success "User '$username' created successfully!"
@@ -2587,6 +2808,15 @@ create_user() (
     if [[ "$connection_type" == "proxy" || "$connection_type" == "both" ]]; then
         if ! export_all_proxy_configs "$username" "$proxy_password"; then
             log_warning "Failed to export proxy configs (continuing anyway)"
+        elif [[ "$proxy_password_stdin" == true ]]; then
+            echo ""
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "  🌐 PROXY CONFIGURATION"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo "Config files saved to: ${user_dir}/"
+            echo "View credentials later with: familytraffic show-user $username"
+            echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+            echo ""
         else
             # v5.1: Display proxy URIs after successful export
             local socks5_uri=""
@@ -3096,6 +3326,8 @@ if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
     export -f user_exists
     export -f get_user_info
     export -f validate_username
+    export -f validate_proxy_password
+    export -f select_proxy_password
     export -f validate_fingerprint
     export -f validate_external_proxy_assignment
     export -f generate_uuid
@@ -3138,10 +3370,11 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     case "${1:-}" in
         create|add)
             if [[ -z "${2:-}" ]]; then
-                log_error "Usage: $0 create <username>"
+                log_error "Usage: $0 create <username> [vpn|proxy|both] [--proxy-password-stdin]"
                 exit 1
             fi
-            create_user "$2"
+            shift
+            create_user "$@"
             ;;
         remove|delete|rm)
             if [[ -z "${2:-}" ]]; then
