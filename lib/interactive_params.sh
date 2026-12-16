@@ -124,7 +124,7 @@ check_selected_ports() {
     for port in "$FT_VLESS_PUBLIC_PORT" "$FT_HTTPS_PROXY_PORT" "$FT_SOCKS_TLS_PORT" "$FT_HTTP_PLAIN_PORT" "$FT_SOCKS_PLAIN_PORT"; do
         [[ -n $port ]] || continue
         case "$port" in
-            22|80|844[3-6]|8448|10800|18118|10085|"${ssh_connection##* }")
+            22|53|80|4443|844[3-6]|8448|10800|18118|10085|"${ssh_connection##* }")
                 echo "Port $port is reserved for management or an internal service" >&2; return 1 ;;
         esac
         if awk -v port="$port" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$sockets"; then
