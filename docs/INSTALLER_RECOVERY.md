@@ -15,8 +15,11 @@ sudo bash install.sh
 | Existing deployment | Effect |
 |---|---|
 | Enter, 3 or timeout | Exit without applying a change. |
-| 1 — Recover saved settings | Reconcile the current service mode, enabled ports and saved DNS policy. A missing DNS marker keeps legacy host resolution. |
+| 1 — Recover saved settings | Reconcile the saved mode, ports and DNS policy. If `FT_MANAGED_DNS` is missing or `0`, host DNS stays unchanged. |
 | 2 — Reinstall and select ports | Enter a new TCP port for each enabled service or press Enter to keep its value. Proxy and combined modes enable managed DNS even when ports stay unchanged. |
+
+To convert an unmanaged HTTPS proxy on port 443, choose **2** and press Enter at the port prompt to retain 443.
+The installer keeps the saved accounts. If the menu offers **Restore previous backup**, follow [Interrupted operations](#interrupted-operations) instead.
 
 Review the proposed endpoints, interruption warning and backup location.
 For recovery, reinstall, restoration and retry, type the full word `yes` in any letter case.
@@ -36,10 +39,91 @@ After a port change, update client profiles from the regenerated exports. An exi
 
 Fresh proxy and combined installs use a shared Unbound cache. VPN-only setup keeps the host DNS policy.
 A successful managed installation records `FT_MANAGED_DNS=1` in the deployment's `.env`.
-The host and host-network container use loopback. Unbound verifies Cloudflare, Google and Quad9 over TCP 853.
+The host and host-network container use loopback. Unbound authenticates Cloudflare, Google and Quad9 using DNS over TLS on TCP 853.
 Check time synchronization, the system CA store, TCP 853 access, and available RAM first.
 The installer refuses unsupported resolver owners, conflicting listeners, split DNS or incompatible firewall management.
-It supports static resolver files and compatible NetworkManager and systemd-resolved configurations.
+
+### OpenNebula guests
+
+The installer checks OpenNebula first if it finds `/etc/netplan/50-one-context.yaml`, `/run/one-context` or `/etc/one-context.d`.
+Missing or conflicting evidence stops activation without a fallback to another owner.
+
+| Component | Required state before first activation |
+|---|---|
+| Guest agent | Ubuntu 24.04 with `one-context` 6.10.0-1. The `one-context-local`, `one-context-online` and `one-context` services are active. The provider scripts are root-owned and executable. All three stages agree on the assigned hostname and nameservers. |
+| Interfaces | The generated Netplan file is the only profile. Its static addresses match the active systemd-networkd configuration. No competing owner, override, per-link DNS server, search domain or DNS route is present. |
+| NetworkManager | The service is active with `dns=none` and `unmanaged-devices=*`. All devices report `unmanaged`. |
+| Hostname | The short name matches the guest hostname. Both the short and fully qualified names have loopback aliases in `/etc/hosts`. The assigned suffix has at least two labels. |
+| Resolver | A regular, root-owned `/etc/resolv.conf` lists the provider nameservers in order, followed by one matching `domain` line. No separate search list is allowed. Active systemd-resolved reports those global servers and either that suffix or no global domain. |
+
+If you see `OpenNebula DNS conflict`, inspect the following state locally. Keep runtime context files private.
+
+```bash
+dpkg-query -W one-context
+systemctl is-active one-context-local one-context-online one-context systemd-networkd systemd-resolved NetworkManager
+networkctl status
+nmcli -f DEVICE,STATE device status
+ls -l /etc/resolv.conf
+cat /etc/resolv.conf
+resolvectl dns
+resolvectl domain
+sudo ss -luntp 'sport = :53'
+```
+
+Before activation, check for an unexpected listener, a symlink, conflicting resolved settings or a foreign hook at either managed path below.
+Repeat runs verify the saved DNS marker, managed files, hooks and socket owners. The installer never overwrites a foreign hook.
+If private DNS is required, keep the existing policy. Do not remove provider files or bypass a refusal.
+The installer rechecks ownership before activation and uses the guest agent's lock during file changes and restoration.
+If the context is busy, wait for the agent to finish. Leave its lock intact.
+
+#### Package installation
+
+If `unbound-checkconf`, `nft`, `dig` and the system CA bundle are available, the installer skips DNS package setup.
+Otherwise, automatic installation on OpenNebula requires Unbound to be absent and the existing `/usr/sbin/policy-rc.d` to match the tested policy.
+The policy must be a regular file with one link, owner and group `root:root` and mode `0755`.
+Its entire content must be `exit 0` followed by one newline.
+Do not replace an operator policy to pass this check.
+
+The installer creates a temporary systemd preset and sets `SYSTEMD_OFFLINE=1` only for the package command.
+It removes the preset and checks that the policy is unchanged.
+Both distribution units, `unbound.service` and `unbound-resolvconf.service`, must remain inactive and disabled with no recorded start.
+Conflicting units, overrides or preset priorities stop setup. Installed packages can remain after a failure or rollback.
+
+#### Local names and provider updates
+
+The host, Docker and Xray use the systemd-resolved listener at `127.0.0.1:53` over UDP and TCP.
+It sends public queries to the shared `familytraffic-unbound` cache at `127.0.0.2:53`.
+The stub has no cache or fallback servers. LLMNR and multicast DNS are off.
+The short and qualified hostnames resolve locally. Unknown names under the assigned suffix return `NXDOMAIN` without reaching encrypted providers.
+Unknown bare single-label A and AAAA queries stay local and can return `SERVFAIL`.
+Bare TXT, SRV and HTTPS queries can reach encrypted providers.
+Direct queries to the internal cache bypass the stub's single-label filter. Applications with their own encrypted resolvers can bypass this policy.
+
+The nftables guard starts before the resolver switch and before `one-context-local` at boot.
+It blocks external TCP and UDP port 53 over IPv4 and IPv6. Each provider rewrite can briefly interrupt DNS.
+Two root-owned executable hooks in `/etc/one-context.d` atomically restore the regular resolver file after compatible writes.
+
+| Stage | Provider writer | Managed hook |
+|---|---|---|
+| Local and online, once each | `loc-10-network` | `loc-11-familytraffic-dns` |
+| Network | `net-15-hostname` | `net-16-familytraffic-dns` |
+
+The installer leaves provider scripts, context files, Netplan, interface settings and `/etc/hosts` intact. It does not restart the management link.
+After a reboot or provider update, check all three hook results and repeat the resolver checks above.
+
+```bash
+sudo journalctl -b -t one-contextd --no-pager -o cat | grep -E '^Script (loc-10-network|loc-11-familytraffic-dns|net-15-hostname|net-16-familytraffic-dns): Finished with exit code '
+```
+
+Expect exit code 0 after each writer and hook. Check for `nameserver 127.0.0.1` and the original `domain` in `/etc/resolv.conf`.
+The resolved global server should be `127.0.0.2`, with the original suffix and `~.` as global domains.
+An active agent alone does not prove DNS works. A failed hook, changed suffix or extra search domain can leave DNS unavailable while the guard remains active.
+Keep the guard active. Ask the provider to restore compatible settings and regenerate the context.
+Then [verify DNS and proxy access](#verify-dns-and-proxy-access).
+
+### Other supported DNS owners
+
+The installer supports static resolver files and compatible NetworkManager and systemd-resolved configurations.
 Review the active profiles before proceeding. Automatic DNS from DHCP is ignored on managed profiles.
 On NetworkManager hosts, keep DNS settings in the active connection profile.
 A separate Netplan override can add external servers back to that profile and trigger a rollback.
@@ -75,6 +159,8 @@ Check whether those servers answer private names before switching to public upst
 Keep settings required by private networks or VPNs. Resolve unknown owners, conflicting overrides or split DNS requirements before retrying.
 Keep the resolver symlink and backup intact. A failure during this check occurs before DNS activation.
 
+### Shared cache and firewall guard
+
 The RRset and message caches are sized at 64 MiB and 32 MiB. Allow additional memory for the process and other services.
 If Unbound supports `discard-timeout`, the installer sets it to 4,000 ms to match the local lookup check.
 This keeps a local UDP client eligible for a reply while Unbound tries another encrypted provider.
@@ -86,15 +172,29 @@ This affects every host process and host-network container, including applicatio
 The table leaves forwarded networks and SSH input rules alone. Docker startup requires the DNS guard.
 Client DNS settings and the route to the proxy remain independent of this host policy.
 
+### Interrupted operations
+
 If encrypted providers stop responding, uncached queries can fail. The guard stays active.
 After a complete outage, Unbound can temporarily return `SERVFAIL` while it retries the providers.
 Check a fresh name again after connectivity returns. Keep the DNS guard active during recovery.
 Exit status 2 during verification indicates unfinished work. Read the reported backup's `state.json`.
 Keep the `.reinstall-pending` marker. Run the installer again in a terminal.
-Choose 2 to retry verification after an outage. A retry may restart Unbound to clear failed upstream state.
-Choose 1 to restore the previous snapshot after an interruption. This can restore a plaintext resolver.
+
+| Interrupted operation | When to use it |
+|---|---|
+| 1 — Restore previous backup | Restore the verified snapshot after partial activation or interrupted restoration, including after reboot. Use this option to abandon pending verification. |
+| 2 — Retry pending verification | Only at checkpoint `pending`, after encrypted connectivity returns. A retry may restart Unbound to clear failed upstream state. |
+| Enter, 3 or timeout | Exit and keep the recovery record. |
+
+At other checkpoints, including `applying-dns` and `restoring`, only explicit restoration is available.
+DNS and proxy service can remain interrupted until recovery succeeds.
+On OpenNebula, the snapshot includes both hook paths. Restoration checks the resolver and the previous hooks or their absence.
+An already managed deployment keeps its guard. Restoring an unmanaged deployment releases the new guard only after resolver verification.
+**Plaintext DNS may resume after restoration.**
 Do not make concurrent configuration or account changes during recovery.
 If restoration fails, keep the backup and guard. Investigate the failed step before retrying.
+
+### Verify DNS and proxy access
 
 Verify a second SSH connection and the expected public ports. On a managed host, inspect the policy and test both DNS paths.
 
@@ -108,7 +208,8 @@ sudo docker exec familytraffic nslookup example.org
 sudo familytraffic-security check
 ```
 
-Skip the resolved query on static hosts without systemd-resolved. Never inject outages on a live server.
+Skip the resolved query on static hosts without systemd-resolved. For an existing proxy account, verify authenticated CONNECT and anonymous HTTP 407.
+Never inject outages on a live server.
 
 ## SSH and UFW
 
@@ -242,6 +343,14 @@ The installer stores exclusions in `/etc/fail2ban/jail.d/zz-familytraffic-allowl
 Use a dedicated Ubuntu 24.04 cloud image in qcow2 format. Never attach a production disk.
 Prepare a test-only SSH key for the cloud image's ubuntu account. The guest account needs passwordless sudo.
 Use systemd-resolved on ens3, no swap and no automatic package upgrades.
+Keep the base image and test key outside the checkout. The runner needs Python 3, qemu-img, qemu-system-x86_64, tar and the OpenSSH client.
+Each case uses a temporary overlay, restricted user networking and a loopback-only SSH forward.
+The synthetic CA, TLS endpoints, fault injections and clock changes stay inside the guest.
+The tests substitute a prepared certificate, the preloaded image and a clock synchronization response for external bootstrap services.
+Test the live certificate and image supply paths separately before rollout.
+
+### Ordinary resolver guests
+
 Run the suite on separate images for networkd, NetworkManager and static ifupdown.
 Use DHCP on the first two images. Name the NetworkManager connection netplan-ens3.
 Give the test profile the addresses `192.0.2.53` and `2001:db8::53` as DNS servers before shutdown.
@@ -253,14 +362,31 @@ Keep networkd active with no matching profile for ens3. Confirm that ifquery rep
 Before isolation, install docker.io, docker-compose-v2, dnsutils, ufw, nftables, tcpdump, unbound, jq, fail2ban, qrencode, certbot and openssl.
 Install network-manager only on the NetworkManager base.
 Disable the stock Unbound unit. Load the reviewed local familytraffic:proxy-security image into the guest.
-Shut down the guest and make the base read-only. Point FT_TEST_BASE and FT_TEST_KEY at that image and the test private key.
-Keep both files outside the checkout. The runner needs qemu-img, qemu-system-x86_64, tar and the OpenSSH client.
+Shut down the guest and make the base read-only. Export `FT_TEST_BASE` and `FT_TEST_KEY` with the paths to that image and test private key.
+Each guest uses 896 MiB of RAM.
 
 ```bash
 python3 tests/integration/test_reinstall_vm.py
 ```
 
-Each case creates a temporary overlay with 896 MiB of RAM and restricted user networking.
-A loopback-only SSH forward reaches the guest. The synthetic CA, TLS endpoints, fault injections and clock changes stay inside the guest.
-The tests substitute a prepared certificate, the preloaded image and a clock synchronization response for external bootstrap services.
-Test the live certificate and image supply paths separately before rollout.
+### OpenNebula test guest
+
+Prepare a separate Ubuntu 24.04 amd64 base. Install `genisoimage` on the runner. Allow 1500 MiB of RAM per guest.
+
+1. Install the same guest tools as above, except Unbound. Include NetworkManager, ca-certificates and `one-context` 6.10.0-1.
+2. Configure the [OpenNebula guest services and policy](#opennebula-guests). Let the agent generate the only Netplan profile and the regular resolver file.
+3. Use only synthetic metadata. The [launcher](../tests/integration/reinstall_guest.py) supplies two static interfaces, ens3 and ens4, and changes the `CONTEXT` CD through QMP.
+4. Prepare the [tested package policy](#package-installation) on this disposable base. Cache signed APT metadata, the Unbound package and all required dependencies for offline installation.
+5. Load the reviewed local `familytraffic:proxy-security` image. Shut down the guest and make the base read-only.
+6. Export `FT_TEST_BASE` for this image and `FT_TEST_KEY` for its test private key. Run the provider suite from the checkout root.
+
+```bash
+python3 -B tests/integration/test_opennebula_dns_vm.py -v
+```
+
+The five provider cases exercise fresh proxy and combined installs, conversion and repeat on port 443, reboot, context refresh, refusals and rollback.
+They check package state, local names, shared cache hits, delayed replies, failover, outage retry and explicit restoration after reboot.
+Managed capture windows require encrypted traffic and zero external port 53 packets. Ordinary guest regressions cover VPN-only setup, legacy recovery and DNS rollback.
+
+In a separate synthetic update, an extra search domain caused three hook refusals. A compatible update restored all three passes and proxy traffic.
+An interrupted activation also required explicit restoration after reboot.
