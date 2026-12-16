@@ -16,9 +16,10 @@ dns_owner() {
         *) echo "Unsupported resolver owner: $target" >&2; return 1 ;;
     esac
     if systemctl is-active --quiet systemd-resolved; then
-        domains=$(resolvectl domain) || return 1
+        domains=$(LC_ALL=C resolvectl domain) || return 1
         if grep -Ev '^[^:]+:[[:space:]]*(~\.)?[[:space:]]*$' <<<"$domains" | grep -q .; then
             echo 'Review split DNS before activation' >&2
+            echo 'Run "resolvectl domain" and "resolvectl dns" to check for search domains or routes that need the current DNS servers.' >&2
             return 1
         fi
         if ! systemctl is-active --quiet NetworkManager; then

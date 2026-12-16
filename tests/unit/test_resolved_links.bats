@@ -44,6 +44,20 @@ setup() {
     [[ "$output" == *'Unsupported per-link DNS owner'* ]]
 }
 
+@test "split DNS stops before a reinstall snapshot and points to the resolver checks" {
+    source lib/deployment_transaction.sh
+    BACKUP="$BATS_TEST_TMPDIR/snapshot"
+    DEPLOY_ROOT="$BATS_TEST_TMPDIR/deployment"
+    FT_DNS_CANDIDATE=1 OPERATION=reinstall
+    deployment_snapshot() { mkdir "$2"; return 1; }
+    LINK_DOMAIN='~private.example'
+    run save_inventory
+    [ "$status" -eq 1 ]
+    [ ! -e "$BACKUP" ]
+    [[ "$output" == *'resolvectl domain'* && "$output" == *'resolvectl dns'* ]]
+    [[ "$output" != *'private.example'* ]]
+}
+
 @test "an unmanaged link or unsafe profile cannot supply a persistent path" {
     LINK_STATE=unmanaged
     run dns_link_profiles
