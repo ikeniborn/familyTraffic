@@ -1,4 +1,11 @@
 ---
+result_check:
+  verdict: OK
+  source: plan
+  plan_hash: e2d072d361ca3338
+  last_run: 2026-12-16
+  reviewed: true
+  docs_checked: true
 chain:
   intent: docs/superpowers/intents/2026-12-16-proxy-dns-reinstall-diagnosis-intent.md
   spec: docs/superpowers/specs/2026-12-16-proxy-dns-reinstall-diagnosis-design.md
