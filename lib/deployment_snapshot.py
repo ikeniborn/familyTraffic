@@ -4,9 +4,22 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+# Release each dependency before its target, independent of manifest order.
+DNS_GUARD_FILES = (
+    "/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf",
+    "/etc/systemd/system/familytraffic-dns-guard.service",
+    "/etc/familytraffic-dns.nft",
+)
+DNS_OPENNEBULA_HOOKS = (
+    "/etc/one-context.d/loc-11-familytraffic-dns",
+    "/etc/one-context.d/net-16-familytraffic-dns",
+)
 
 
 def sync_dir(path):
@@ -99,7 +112,7 @@ def snapshot(directory, paths):
     checkpoint(directory, "saved")
 
 
-def verify(directory, live=False):
+def verify(directory, live=False, *, skip_live=()):
     if directory.is_symlink() or directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077:
         raise ValueError("Unsafe backup directory")
     manifest = directory / "manifest.json"
@@ -108,15 +121,86 @@ def verify(directory, live=False):
     records = json.loads(manifest.read_bytes())
     for i, (name, record) in enumerate(records.items()):
         path = checked(Path(name))
-        if inspect(directory / str(i)) != record or (live and inspect(path) != record):
+        if inspect(directory / str(i)) != record or (live and name not in skip_live and inspect(path) != record):
             raise ValueError(f"Snapshot mismatch for {path}")
     return records
 
 
-def restore(directory):
-    records = verify(directory)
-    for i, (name, record) in enumerate(records.items()):
+def release_guard():
+    for name in DNS_GUARD_FILES:
         path = checked(Path(name))
+        path.unlink(missing_ok=True)
+        if path.parent.exists():
+            sync_dir(path.parent)
+        if os.path.lexists(path):
+            raise ValueError(f"DNS guard dependency still present at {path}")
+
+
+def trusted_hook(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o755 or info.st_nlink != 1):
+        raise ValueError("OpenNebula DNS conflict. Unsafe provider hook.")
+    return info
+
+
+def restore_hook(path, saved, record):
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+        raise ValueError("OpenNebula DNS conflict. Unsafe provider hook directory.")
+    if record["type"] == "file":
+        trusted_hook(saved)
+    elif record["type"] != "absent":
+        raise ValueError("OpenNebula DNS conflict. Unexpected saved provider hook.")
+
+    # Service and application recovery can run between the initial check and this path.
+    try:
+        current = trusted_hook(path)
+    except FileNotFoundError:
+        current = None
+    if current is not None:
+        if record["type"] == "file" and inspect(path) == record:
+            return
+        staged = saved.parent / "stage" / path.name
+        trusted_hook(staged)
+        if path.read_bytes() != staged.read_bytes():
+            raise ValueError("OpenNebula DNS conflict. Review the existing provider hooks.")
+        confirmed = trusted_hook(path)
+        if not os.path.samestat(current, confirmed) or current.st_ctime_ns != confirmed.st_ctime_ns:
+            raise ValueError("OpenNebula DNS conflict. Provider hook changed during restoration.")
+        path.unlink()
+        sync_dir(path.parent)
+    if record["type"] == "file":
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            candidate = Path(tmp) / "restored"
+            copy_item(saved, candidate, record)
+            # GNU mv can leave the source in place and still return success on a collision.
+            subprocess.run(["mv", "-nT", "--", candidate, path], check=True)
+            if os.path.lexists(candidate):
+                raise ValueError("OpenNebula DNS conflict. A provider hook appeared during restoration.")
+            sync_dir(path.parent)
+
+
+def restore(directory, operation="restore"):
+    records = verify(directory)
+    skip = ()
+    if operation in ("restore-guarded", "restore-guard"):
+        if any(records.get(name) != {"type": "absent"} for name in DNS_GUARD_FILES):
+            raise ValueError("Cannot verify the original absence of the DNS guard")
+        if operation == "restore-guard":
+            # Application recovery runs between the two passes. Do not replay it on release.
+            release_guard()
+            verify(directory, live=True, skip_live=records.keys() - set(DNS_GUARD_FILES))
+            checkpoint(directory, "files-restored")
+            return
+        skip = DNS_GUARD_FILES
+    for i, (name, record) in enumerate(records.items()):
+        if name in skip:
+            continue
+        path = checked(Path(name))
+        if name in DNS_OPENNEBULA_HOOKS:
+            restore_hook(path, directory / str(i), record)
+            continue
         if inspect(path) == record:
             continue
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -130,8 +214,9 @@ def restore(directory):
             else:
                 os.replace(candidate, path)
             sync_dir(path.parent)
-    verify(directory, live=True)
-    checkpoint(directory, "files-restored")
+    verify(directory, live=True, skip_live=skip)
+    if operation != "restore-guarded":
+        checkpoint(directory, "files-restored")
 
 
 if __name__ == "__main__":
@@ -144,8 +229,8 @@ if __name__ == "__main__":
         snapshot(backup, args)
     elif operation == "checkpoint":
         checkpoint(backup, *args)
-    elif operation == "restore":
-        restore(backup)
+    elif operation in ("restore", "restore-guarded", "restore-guard"):
+        restore(backup, operation)
     elif operation in ("verify", "unchanged"):
         verify(backup, operation == "unchanged")
     else:

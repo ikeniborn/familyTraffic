@@ -5,8 +5,24 @@ dns_probe() {
     python3 "$DNS_LIB/managed_dns.py" probe "$1"
 }
 
+dns_opennebula_present() {
+    local marker
+    for marker in /etc/netplan/50-one-context.yaml /run/one-context /etc/one-context.d; do
+        if [[ -e $marker || -L $marker ]]; then return 0; fi
+    done
+    return 1
+}
+
+dns_opennebula_owner() {
+    python3 -B "$DNS_LIB/opennebula_dns.py" owner "$1"
+}
+
 dns_owner() {
     local target domains servers
+    if dns_opennebula_present; then
+        dns_opennebula_owner "${SAVED_DNS:-0}"
+        return
+    fi
     target=$(readlink -f /etc/resolv.conf) || return 1
     case "$target" in
         /etc/resolv.conf) [[ -f $target ]] || return 1 ;;
@@ -46,27 +62,47 @@ dns_owner() {
     fi
 }
 
+dns_match_owner() {
+    printf '%s\n' "$2" | cmp -s - "$1/owner" || {
+        echo 'DNS owner changed during staging. Check resolvectl dns, resolvectl domain and networkctl status.' >&2
+        return 1
+    }
+}
+
 dns_prepare() {
-    local stage=$1 sockets
+    local stage=$1 owner sockets
     local -a options=()
-    dns_owner >"$stage/owner" || return 1
+    owner=$(dns_owner) || return 1
+    if [[ -e $stage/owner || -L $stage/owner || $stage == "${BACKUP:-}/stage" ]]; then
+        dns_match_owner "$stage" "$owner" || return 1
+    else
+        printf '%s\n' "$owner" >"$stage/owner" || return 1
+    fi
     [[ $(timedatectl show -p NTPSynchronized --value) == yes ]] || { echo 'Synchronize host time first' >&2; return 1; }
-    sockets=$(ss -H -luntp 'sport = :53') || return 1
     if [[ ${SAVED_DNS:-0} == 1 ]]; then
         systemctl is-active --quiet familytraffic-unbound || return 1
-        sockets=$(sed '/"unbound"/d' <<<"$sockets")
     elif systemctl is-active --quiet unbound || systemctl is-enabled --quiet unbound ||
          [[ -e /etc/unbound/familytraffic.conf || -e /etc/familytraffic-dns.nft ]]; then
         echo 'Existing resolver requires review' >&2
         return 1
     fi
-    if grep -Ev '127\.0\.0\.5[34](%lo)?:53.*"systemd-resolve"|^$' <<<"$sockets" | grep -q .; then
-        echo 'Port 53 has an unmanaged listener' >&2
-        return 1
+    # The provider reader checked every socket and service PID during discovery.
+    if [[ $owner != opennebula:* ]]; then
+        sockets=$(ss -H -luntp 'sport = :53') || return 1
+        if [[ ${SAVED_DNS:-0} == 1 ]]; then sockets=$(sed '/"unbound"/d' <<<"$sockets"); fi
+        if grep -Ev '127\.0\.0\.5[34](%lo)?:53.*"systemd-resolve"|^$' <<<"$sockets" | grep -q .; then
+            echo 'Port 53 has an unmanaged listener' >&2
+            return 1
+        fi
     fi
-    install_dns_dependencies || return 1
+    install_dns_dependencies "${owner%%:*}" || return 1
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || return 1
-    if ip -6 addr show dev lo | grep -q 'inet6 ::1/'; then options+=(ipv6); fi
+    if [[ $owner == opennebula:* ]]; then
+        python3 -B "$DNS_LIB/opennebula_dns.py" render "${owner#*:}" "$stage" || return 1
+        options+=("suffix=${owner#*.}")
+    elif ip -6 addr show dev lo | grep -q 'inet6 ::1/'; then
+        options+=(ipv6)
+    fi
     if unbound-checkconf -o discard-timeout /dev/null >/dev/null 2>&1; then options+=(discard-timeout); fi
     python3 "$DNS_LIB/managed_dns.py" render "${options[@]}" >"$stage/unbound.conf" || return 1
     unbound-checkconf "$stage/unbound.conf" || return 1
