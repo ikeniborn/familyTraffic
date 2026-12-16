@@ -61,3 +61,14 @@ preflight_ports() {
         done < <(awk -v port="$port" '$4 ~ (":" port "$")' <<< "$sockets")
     done
 }
+
+lock_deployment() {
+    exec 200>/var/lock/familytraffic_deploy.lock || return 1
+    flock -n 200 || return 1
+    exec 201>/var/lock/familytraffic_users.lock || return 1
+    flock -n 201 || { echo 'User update in progress' >&2; return 1; }
+}
+
+deployment_snapshot() {
+    python3 "$REINSTALL_LIB/deployment_snapshot.py" "$@"
+}
