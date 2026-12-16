@@ -10,7 +10,7 @@ TARGETS = (("1.1.1.1", "cloudflare-dns.com"),
 CA = "/etc/ssl/certs/ca-certificates.crt"
 
 
-def render_unbound(ipv6=False):
+def render_unbound(ipv6=False, *, supports_discard_timeout=False):
     lines = """server:
   interface: 127.0.0.1
   port: 53
@@ -33,6 +33,9 @@ def render_unbound(ipv6=False):
   log-queries: no""".splitlines()
     if ipv6:
         lines.append("  interface: ::1")
+    if supports_discard_timeout:
+        # Keep the UDP reply window open for the full local failover check.
+        lines.append("  discard-timeout: 4000")
     lines += [f'  tls-cert-bundle: "{CA}"', "forward-zone:", '  name: "."',
               "  forward-first: no", "  forward-tls-upstream: yes"]
     for address, hostname in TARGETS:
@@ -105,7 +108,7 @@ def available(name):
 
 if __name__ == "__main__":
     if sys.argv[1] == "render":
-        print(render_unbound("ipv6" in sys.argv), end="")
+        print(render_unbound("ipv6" in sys.argv, supports_discard_timeout="discard-timeout" in sys.argv), end="")
     elif sys.argv[1] == "probe":
         sys.exit(0 if available(sys.argv[2]) else 2)
     else:

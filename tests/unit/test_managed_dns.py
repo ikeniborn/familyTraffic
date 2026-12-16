@@ -18,6 +18,12 @@ class DNSConfigTest(unittest.TestCase):
         self.assertEqual(config.count("forward-addr:"), 3)
         self.assertNotIn("0.0.0.0", config)
 
+    def test_delayed_udp_reply(self):
+        self.assertNotIn("discard-timeout:", dns.render_unbound())
+        config = dns.render_unbound(supports_discard_timeout=True)
+        self.assertIn("  discard-timeout: 4000\n", config)
+        self.assertIn("  serve-expired-client-timeout: 1800\n", config)
+
     def test_reply(self):
         query = dns.query("test.example")
         reply = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + query[12:]
