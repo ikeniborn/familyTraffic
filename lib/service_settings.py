@@ -8,7 +8,7 @@ KEYS = (
     "FT_SERVICE_MODE", "FT_VLESS_PUBLIC_PORT", "FT_HTTPS_PROXY_PORT",
     "FT_SOCKS_TLS_PORT", "FT_HTTP_PLAIN_PORT", "FT_SOCKS_PLAIN_PORT",
 )
-FLAGS = {"ENABLE_PUBLIC_PROXY", "ENABLE_PROXY_TLS", "PROXY_NOTLS_ENABLED"}
+FLAGS = {"FT_MANAGED_DNS", "ENABLE_PUBLIC_PROXY", "ENABLE_PROXY_TLS", "PROXY_NOTLS_ENABLED"}
 
 
 def read_fields(path):
@@ -92,6 +92,8 @@ def legacy_settings(xray, nginx, flags):
 
 def read_settings(root):
     fields = read_fields(root / ".env")
+    if fields.get("FT_MANAGED_DNS", "0") not in ("0", "1"):
+        raise ValueError(".env: invalid FT_MANAGED_DNS")
     legacy = not any(key in fields for key in KEYS)
     if legacy:
         values = legacy_settings(root / "config/xray_config.json", root / "config/nginx/nginx.conf", fields)
@@ -108,6 +110,9 @@ def read_settings(root):
         for flag, enabled in compatibility.items():
             if flag in fields and fields[flag] != str(enabled).lower():
                 raise ValueError(f".env: {flag} conflicts with saved service ports")
+    values["FT_MANAGED_DNS"] = fields.get("FT_MANAGED_DNS", "0")
+    if values["FT_MANAGED_DNS"] == "1" and values["FT_SERVICE_MODE"] == "vpn":
+        raise ValueError(".env: FT_MANAGED_DNS conflicts with VPN-only mode")
     values["FT_LEGACY_SERVICE_SETTINGS"] = "true" if legacy else "false"
     return values
 
