@@ -331,6 +331,23 @@ seal_fixture() {
     [ -z "$(compgen -G "$BATS_TEST_TMPDIR/.familytraffic-dns.*")" ]
 }
 
+@test "an interruption before cleanup leaves a published provider hook with one link for rollback" {
+    seal_fixture
+    local hook=loc-11-familytraffic-dns
+    interrupt_cleanup() {
+        rm() {
+            [[ ${!#} == "$BATS_TEST_TMPDIR/.familytraffic-dns."* ]] || return 1
+            kill -KILL "$BASHPID"
+        }
+        dns_install_atomic 755 "$BACKUP/stage/$hook" "$BATS_TEST_TMPDIR/$hook" create
+    }
+    run interrupt_cleanup
+    [ "$status" -eq 137 ]
+    [ "$(stat -c '%a:%h' "$BATS_TEST_TMPDIR/$hook")" = 755:1 ]
+    dns_opennebula_check_hooks "$BACKUP/stage"
+    [ -z "$(compgen -G "$BATS_TEST_TMPDIR/.familytraffic-dns.*")" ]
+}
+
 @test "saved activation checks both hooks without replacing either file" {
     seal_fixture
     local first=$BATS_TEST_TMPDIR/loc-11-familytraffic-dns second=$BATS_TEST_TMPDIR/net-16-familytraffic-dns before

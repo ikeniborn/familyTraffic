@@ -250,7 +250,12 @@ dns_install_atomic() (
     trap 'exit 1' INT TERM HUP
     install -m "$mode" "$source" "$temporary" || return 1
     if [[ ${4:-} == create ]]; then
-        ln -T -- "$temporary" "$target"
+        # GNU mv can return success when an existing hook prevents the rename.
+        mv -nT -- "$temporary" "$target" || return 1
+        [[ ! -e $temporary && ! -L $temporary ]] || {
+            echo 'OpenNebula DNS conflict. A provider hook appeared during installation.' >&2
+            return 1
+        }
     else
         mv -fT "$temporary" "$target"
     fi
