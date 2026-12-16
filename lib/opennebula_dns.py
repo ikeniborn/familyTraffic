@@ -36,13 +36,16 @@ def suffix(fqdn):
 
 def context(text: str):
     fields = {}
-    # Skip quoted multiline scripts as one record, even when they mention selected keys.
-    records = re.finditer(r"""^[A-Za-z0-9_]+=(?:'[^']*'|"(?:[^"\\]|\\.)*")$|^.+$""", text, re.M)
-    for record in records:
-        line = record.group()
-        if not re.match(rf'\s*(?:export\s+)?{SELECTED}\b', line):
+    # Consume each complete record. Never resume inside an unsupported script.
+    record = re.compile(r"""(?:[ \t]*(?:#[^\n]*)?|([A-Za-z0-9_]+)=(?:'[^']*'|"(?:[^"$\x60\\]|\\.)*"))$""", re.M)
+    position = 0
+    while position < len(text):
+        entry = record.match(text, position)
+        require(entry, 'Unsupported context record')
+        position = entry.end() + 1
+        if not entry[1] or not re.fullmatch(SELECTED, entry[1]):
             continue
-        match = re.fullmatch(rf"""({SELECTED})=(['"])([a-zA-Z0-9.: \t-]*)\2""", line)
+        match = re.fullmatch(rf"""({SELECTED})=(['"])([a-zA-Z0-9.: \t-]*)\2""", entry.group())
         require(match, 'Expected a literal context assignment')
         key, _, value = match.groups()
         require(key not in fields, 'Duplicate context field')

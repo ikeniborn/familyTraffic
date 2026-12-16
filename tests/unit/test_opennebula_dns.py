@@ -50,6 +50,11 @@ PACKAGE = ('dpkg-query', '-W', '-f=${Status} ${Version}', 'one-context')
 DOMAIN = ('resolvectl', 'domain')
 DNS = ('resolvectl', 'dns')
 NETWORKD = ('networkctl', 'list', '--json=short')
+SCRIPT_ONLY = tuple(
+    start + '\nSET_HOSTNAME="node.edge.example"\nETH0_DNS="192.0.2.2 192.0.2.3"\n\'\n'
+    for start in ("START_SCRIPT='", "  START_SCRIPT='", "export START_SCRIPT='",
+                  r"START_SCRIPT='private-fixture'\''more")
+)
 
 
 class ContextTest(unittest.TestCase):
@@ -59,8 +64,11 @@ class ContextTest(unittest.TestCase):
             'node.edge.example', ('192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.4', '192.0.2.5')))
 
     def test_multiline_script_cannot_supply_required_fields(self):
-        with self.assertRaises(ValueError):
-            dns.context('''START_SCRIPT='\nSET_HOSTNAME="node.edge.example"\nETH0_DNS="192.0.2.2"\n'\n''')
+        for script in SCRIPT_ONLY:
+            with self.subTest(script=script), self.assertRaises(ValueError):
+                dns.context(script)
+        self.assertEqual(dns.context('# Provider metadata\n\n' + SCRIPT_ONLY[0] + CONTEXT),
+                         ('node.edge.example', ('192.0.2.2', '192.0.2.3')))
 
     def test_rejects_bad_names_and_invalid_literal_assignments(self):
         for name in ('node', 'node.example', 'node..example', '-node.edge.example',
@@ -182,6 +190,12 @@ class OwnerTest(unittest.TestCase):
                 data = self.files.pop(path)
                 self.check_refusal()
                 self.files[path] = data
+
+    def test_owner_refuses_context_fields_embedded_in_scripts_at_every_stage(self):
+        for script in SCRIPT_ONLY:
+            stages = {'/run/one-context/context.sh.' + stage: script for stage in ('local', 'online', 'network')}
+            with self.subTest(script=script), patch.dict(self.files, stages):
+                self.check_refusal()
 
     def test_rejects_unsafe_inputs_and_foreign_paths_even_for_broken_symlinks(self):
         for name, changes in (
