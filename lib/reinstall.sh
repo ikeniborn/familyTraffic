@@ -24,14 +24,17 @@ choose_operation() {
         interrupted) echo '1) Restore previous backup   2) Retry pending verification   3) Exit [default]' >&2 ;;
         *) echo 'Conflicting legacy deployment. See docs/INSTALLER_RECOVERY.md.' >&2; return 1 ;;
     esac
-    read -rt 90 -p '> ' answer || answer=
-    case "$1/$answer" in
-        existing/1) echo recover ;;
-        existing/2) echo reinstall ;;
-        interrupted/1) echo restore ;;
-        interrupted/2) echo retry ;;
-        *) echo exit ;;
-    esac
+    while read -rt 90 -p '> ' answer; do
+        case "$1/$answer" in
+            existing/1) echo recover; return ;;
+            existing/2) echo reinstall; return ;;
+            interrupted/1) echo restore; return ;;
+            interrupted/2) echo retry; return ;;
+            */3|*/) break ;;
+            *) echo 'Choose 1, 2 or 3. Press Enter to exit.' >&2 ;;
+        esac
+    done
+    echo exit
 }
 
 ENDPOINT_KEYS=(FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTTP_PLAIN_PORT FT_SOCKS_PLAIN_PORT)

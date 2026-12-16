@@ -68,6 +68,21 @@ PREDEFINED_DESTINATIONS=(
 # =============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/service_modes.sh"
 
+# Print the selected answer. Only an empty line selects the default.
+prompt_yes_no() {
+    local question=$1 default=$2 options=y/N answer
+    [[ $default == yes ]] && options=Y/n
+    while read -rp "$question [$options]: " answer; do
+        answer=${answer:-$default}
+        case ${answer,,} in
+            y|yes) echo yes; return ;;
+            n|no) echo no; return ;;
+            *) echo 'Please enter yes or no.' >&2 ;;
+        esac
+    done
+    return 1
+}
+
 prompt_service_port() {
     local name=$1 label=$2 default_port=$3 answer
     read -rp "$label port [$default_port]: " answer || return 1
@@ -77,13 +92,15 @@ prompt_service_port() {
 select_service_mode() {
     local answer default_https=8118
     echo "1) VPN only (default)   2) Proxy only   3) VPN and proxy"
-    read -rp "Services [1]: " answer || return 1
-    case "${answer:-1}" in
-        1) FT_SERVICE_MODE=vpn ;;
-        2) FT_SERVICE_MODE=proxy; default_https=443 ;;
-        3) FT_SERVICE_MODE=both ;;
-        *) echo 'Unknown service mode' >&2; return 1 ;;
-    esac
+    while true; do
+        read -rp "Services [1]: " answer || return 1
+        case "${answer:-1}" in
+            1) FT_SERVICE_MODE=vpn; break ;;
+            2) FT_SERVICE_MODE=proxy; default_https=443; break ;;
+            3) FT_SERVICE_MODE=both; break ;;
+            *) echo 'Choose 1, 2 or 3.' >&2 ;;
+        esac
+    done
     FT_VLESS_PUBLIC_PORT='' FT_HTTPS_PROXY_PORT='' FT_SOCKS_TLS_PORT=''
     FT_HTTP_PLAIN_PORT='' FT_SOCKS_PLAIN_PORT=''
     ENABLE_PROXY=false ENABLE_PUBLIC_PROXY=false ENABLE_PROXY_TLS=false PROXY_NOTLS_ENABLED=false
@@ -93,23 +110,18 @@ select_service_mode() {
     if [[ $FT_SERVICE_MODE != vpn ]]; then
         ENABLE_PROXY=true ENABLE_PUBLIC_PROXY=true ENABLE_PROXY_TLS=true
         prompt_service_port FT_HTTPS_PROXY_PORT HTTPS "$default_https" || return 1
-        read -rp "Enable SOCKS5 over TLS? [y/N]: " answer || return 1
-        case "${answer,,}" in
-            y|yes) prompt_service_port FT_SOCKS_TLS_PORT SOCKS5S 1080 || return 1 ;;
-            n|no|'') ;;
-            *) echo 'Expected yes or no' >&2; return 1 ;;
-        esac
-        read -rp "Also enable plaintext proxy ports (credentials travel in cleartext)? [y/N]: " answer || return 1
-        case "${answer,,}" in
-            y|yes)
-                PROXY_NOTLS_ENABLED=true
-                prompt_service_port FT_HTTP_PLAIN_PORT HTTP 8119 || return 1
-                if [[ -n $FT_SOCKS_TLS_PORT ]]; then
-                    prompt_service_port FT_SOCKS_PLAIN_PORT SOCKS5 1081 || return 1
-                fi ;;
-            n|no|'') ;;
-            *) echo 'Expected yes or no' >&2; return 1 ;;
-        esac
+        answer=$(prompt_yes_no 'Enable SOCKS5 over TLS?' no) || return 1
+        if [[ $answer == yes ]]; then
+            prompt_service_port FT_SOCKS_TLS_PORT SOCKS5S 1080 || return 1
+        fi
+        answer=$(prompt_yes_no 'Also enable plaintext proxy ports (credentials travel in cleartext)?' no) || return 1
+        if [[ $answer == yes ]]; then
+            PROXY_NOTLS_ENABLED=true
+            prompt_service_port FT_HTTP_PLAIN_PORT HTTP 8119 || return 1
+            if [[ -n $FT_SOCKS_TLS_PORT ]]; then
+                prompt_service_port FT_SOCKS_PLAIN_PORT SOCKS5 1081 || return 1
+            fi
+        fi
     fi
     export FT_SERVICE_MODE FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTTP_PLAIN_PORT FT_SOCKS_PLAIN_PORT
     validate_service_settings
@@ -438,10 +450,8 @@ select_docker_subnet() {
         echo ""
 
         local use_default
-        read -rp "Use default subnet ${DEFAULT_DOCKER_SUBNET}? [Y/n]: " use_default
-        use_default=${use_default:-Y}
-
-        if [[ "$use_default" =~ ^[Yy]$ ]]; then
+        use_default=$(prompt_yes_no "Use default subnet ${DEFAULT_DOCKER_SUBNET}?" yes) || return 1
+        if [[ $use_default == yes ]]; then
             DOCKER_SUBNET="$DEFAULT_DOCKER_SUBNET"
             echo -e "${GREEN}✓ Selected subnet: ${DOCKER_SUBNET}${NC}"
             echo ""
@@ -459,10 +469,8 @@ select_docker_subnet() {
             echo -e "${GREEN}Found available subnet: ${free_subnet}${NC}"
 
             local use_free
-            read -rp "Use this subnet? [Y/n]: " use_free
-            use_free=${use_free:-Y}
-
-            if [[ "$use_free" =~ ^[Yy]$ ]]; then
+            use_free=$(prompt_yes_no 'Use this subnet?' yes) || return 1
+            if [[ $use_free == yes ]]; then
                 DOCKER_SUBNET="$free_subnet"
                 echo -e "${GREEN}✓ Selected subnet: ${DOCKER_SUBNET}${NC}"
                 echo ""
@@ -479,7 +487,7 @@ select_docker_subnet() {
 
     local custom_subnet
     while true; do
-        read -rp "Subnet: " custom_subnet
+        read -rp "Subnet: " custom_subnet || return 1
 
         # Basic CIDR validation
         if [[ ! "$custom_subnet" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
@@ -649,26 +657,13 @@ confirm_parameters() {
     echo ""
 
     local confirm
-    while true; do
-        read -rp "Is this configuration correct? [Y/n]: " confirm
-        confirm=${confirm:-Y}
-
-        case "$confirm" in
-            [Yy]*)
-                echo ""
-                echo -e "${GREEN}✓ Configuration confirmed${NC}"
-                return 0
-                ;;
-            [Nn]*)
-                echo ""
-                echo -e "${YELLOW}Configuration rejected. Please restart installation.${NC}"
-                return 1
-                ;;
-            *)
-                echo -e "${RED}Please answer Y or n${NC}"
-                ;;
-        esac
-    done
+    confirm=$(prompt_yes_no 'Is this configuration correct?' yes) || return 1
+    echo ""
+    if [[ $confirm == no ]]; then
+        echo -e "${YELLOW}Configuration rejected. Please restart installation.${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Configuration confirmed${NC}"
 }
 
 # =============================================================================
@@ -710,7 +705,7 @@ prompt_domain_email() {
 
     local domain_input
     while true; do
-        read -rp "Enter your domain name (e.g., vpn.example.com): " domain_input
+        read -rp "Enter your domain name (e.g., vpn.example.com): " domain_input || return 1
 
         # Validate domain format
         if [[ -z "$domain_input" ]]; then
@@ -741,9 +736,10 @@ prompt_domain_email() {
             echo "  2. Wait for DNS propagation (1-48 hours)"
             echo "  3. Verify: dig +short $domain_input"
             echo ""
-            read -rp "Try another domain? [Y/n]: " retry
-            retry=${retry:-Y}
-            [[ "$retry" =~ ^[Yy]$ ]] && continue || return 1
+            local retry
+            retry=$(prompt_yes_no 'Try another domain?' yes) || return 1
+            [[ $retry == yes ]] || return 1
+            continue
         fi
 
         if [[ "$dns_ip" != "$server_ip" ]]; then
@@ -756,10 +752,9 @@ prompt_domain_email() {
             echo "  2. Continue anyway (certificate acquisition will fail)"
             echo "  3. Try another domain"
             echo ""
-            read -rp "Continue with mismatched DNS? [y/N]: " continue_mismatch
-            continue_mismatch=${continue_mismatch,,}
-
-            if [[ "$continue_mismatch" == "y" || "$continue_mismatch" == "yes" ]]; then
+            local continue_mismatch
+            continue_mismatch=$(prompt_yes_no 'Continue with mismatched DNS?' no) || return 1
+            if [[ $continue_mismatch == yes ]]; then
                 echo -e "${YELLOW}⚠ Proceeding with DNS mismatch (expect cert failure)${NC}"
                 DOMAIN="$domain_input"
                 break
@@ -781,7 +776,7 @@ prompt_domain_email() {
     echo ""
     local email_input
     while true; do
-        read -rp "Enter email for Let's Encrypt notifications: " email_input
+        read -rp "Enter email for Let's Encrypt notifications: " email_input || return 1
 
         # Validate email format
         if [[ -z "$email_input" ]]; then
@@ -1448,6 +1443,7 @@ prompt_dns_selection() {
 
 # Export all functions for use by install.sh
 export -f collect_parameters
+export -f prompt_yes_no
 export -f select_destination_site
 export -f validate_destination
 export -f check_port_availability

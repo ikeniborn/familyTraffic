@@ -18,7 +18,10 @@ sudo bash install.sh
 | 1 — Recover saved settings | Reconcile the current service mode, enabled ports and saved DNS policy. A missing DNS marker keeps legacy host resolution. |
 | 2 — Reinstall and select ports | Enter a new TCP port for each enabled service or press Enter to keep its value. Proxy and combined modes enable managed DNS even when ports stay unchanged. |
 
-Review the proposed endpoints, interruption warning and backup location. Type `YES` to apply the choice.
+Review the proposed endpoints, interruption warning and backup location.
+For recovery, reinstall, restoration and retry, type the full word `yes` in any letter case.
+A single `y` or a typo repeats the question. Press Enter or type `no` to cancel.
+During fresh setup, ordinary yes/no prompts also accept `y` and `n` in either case. Enter selects the displayed default.
 Cancellation, EOF and noninteractive reruns cannot authorize changes. Old cleanup flags cannot remove a deployment.
 If saved settings, listener ownership or legacy resources conflict, resolve the reported discrepancy first.
 Do not delete the database or the previous configuration. Recovery needs the deployment's local Docker image and matching files.
