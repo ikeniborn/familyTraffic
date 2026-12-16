@@ -34,13 +34,13 @@ choose_operation() {
     esac
 }
 
-endpoint_keys=(FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTTP_PLAIN_PORT FT_SOCKS_PLAIN_PORT)
+ENDPOINT_KEYS=(FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTTP_PLAIN_PORT FT_SOCKS_PLAIN_PORT)
 
 preflight_ports() {
     local root=$1 key port sockets line pid owners='' ssh_info=${SSH_CONNECTION-}
     validate_service_settings || return 1
     sockets=$(ss -H -ltnp) || return 1
-    for key in "${endpoint_keys[@]}"; do
+    for key in "${ENDPOINT_KEYS[@]}"; do
         port=${!key-}
         [[ -n $port ]] || continue
         case "$port" in

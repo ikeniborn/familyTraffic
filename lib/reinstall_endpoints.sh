@@ -48,10 +48,12 @@ for user in json.loads((stage/"data/users.json").read_text())["users"]:
         sys.exit("Unsafe client export directory")
 PY
     if [[ $FT_SERVICE_MODE != vpn ]]; then
-        SECURITY_ROOT=$stage SECURITY_LIB=$REINSTALL_LIB SECURITY_XRAY=$stage/config/xray_config.json
+        export SECURITY_ROOT=$stage SECURITY_LIB=$REINSTALL_LIB SECURITY_XRAY=$stage/config/xray_config.json
         security_stage_nginx "$stage/config/nginx/nginx.conf" "$stage/config/nginx/nginx.conf" "$notls" || return 1
     fi
-    VLESS_HOME="$root" ENV_FILE="$stage/.env" USERS_JSON="$stage/data/users.json" \
+    # The child expands its own variables after loading the staged settings.
+    # shellcheck disable=SC2016
+    env VLESS_HOME="$root" ENV_FILE="$stage/.env" USERS_JSON="$stage/data/users.json" \
         CLIENTS_DIR="$stage/data/clients" XRAY_CONFIG="$stage/config/xray_config.json" \
         PROXY_NOTLS_ENABLED="$notls" bash -c '
             source "$1/user_management.sh"
@@ -93,7 +95,7 @@ retire_grants() {
 apply_endpoints() {
     local root=$1 stage=$2 key port
     local -a retired=()
-    for key in "${endpoint_keys[@]}"; do
+    for key in "${ENDPOINT_KEYS[@]}"; do
         port=$(load_service_settings "$root" && echo "${!key}") || return 1
         [[ -z $port || $port == "${!key}" ]] || retired+=("$port")
     done
@@ -107,8 +109,7 @@ apply_endpoints() {
         docker start familytraffic >/dev/null || return 1
     else
         security_paths
-        SECURITY_STOPPED=true
-        SECURITY_EXISTED=false
+        export SECURITY_EXISTED=false
         security_apply && security_reconcile_policy && security_inspect || return 1
     fi
     if [[ -n $FT_VLESS_PUBLIC_PORT ]]; then
@@ -119,10 +120,10 @@ apply_endpoints() {
 }
 
 verify_selected_listeners() {
-    local key port round failed
-    for round in {1..20}; do
+    local key port failed
+    for _ in {1..20}; do
         failed=false
-        for key in "${endpoint_keys[@]}"; do
+        for key in "${ENDPOINT_KEYS[@]}"; do
             port=${!key}
             [[ -z $port ]] || ss -H -ltn "sport = :$port" | grep -q . || failed=true
         done
