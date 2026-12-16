@@ -1,0 +1,42 @@
+#!/usr/bin/env bats
+setup() {
+    source lib/dns_policy.sh
+}
+@test "DNS protection leaves forwarded traffic alone" {
+    run render_dns_guard
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"hook output priority -10"* ]]
+    [[ "$output" != *"hook forward"* && "$output" != *"flush ruleset"* ]]
+    [[ "$output" == *'oifname != "lo" udp dport 53 drop'* && "$output" == *'tcp dport 53 drop'* ]]
+}
+@test "outage is distinct from a local failure" {
+    dns_local_ok() { return 0; }
+    dns_lookup_ok() { return 1; }
+    dns_probe() { return 2; }
+    run dns_check test.example
+    [ "$status" -eq 2 ]
+    dns_probe() { return 0; }
+    run dns_check test.example
+    [ "$status" -eq 1 ]
+    dns_lookup_ok() { return 0; }
+    dns_check test.example
+    dns_local_ok() { return 1; }
+    run dns_check test.example
+    [ "$status" -eq 1 ]
+}
+@test "a preexisting unowned table stops activation" {
+    nft() { return 0; }
+    systemctl() { return 1; }
+    iptables() { echo 'iptables v1.8.9 (nf_tables)'; }
+    SAVED_DNS=0
+    run dns_guard_preflight "$BATS_TEST_TMPDIR"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *conflict* ]]
+}
+@test "only DNS fields change on the selected link" {
+    nmcli() { echo "$*" >>"$BATS_TEST_TMPDIR/nm"; }
+    dns_profile ens3 test-uuid yes 127.0.0.1 yes ''
+    grep -q 'ipv4.ignore-auto-dns yes ipv4.dns 127.0.0.1 ipv6.ignore-auto-dns yes' "$BATS_TEST_TMPDIR/nm"
+    grep -q 'device reapply ens3' "$BATS_TEST_TMPDIR/nm"
+    ! grep -Eq 'down|disconnect|up ' "$BATS_TEST_TMPDIR/nm"
+}
