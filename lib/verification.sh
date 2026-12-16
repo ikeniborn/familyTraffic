@@ -496,6 +496,11 @@ verify_ufw_rules() {
 # ============================================================================
 
 verify_container_internet() {
+    if [[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} == 1 ]]; then
+        source "$(dirname "${BASH_SOURCE[0]}")/managed_compose.sh"
+        managed_container_dns example.org
+        return
+    fi
     log_info "Verification 7/10: Testing container internet connectivity..."
 
     # Use detected DNS if available, otherwise fall back to 8.8.8.8

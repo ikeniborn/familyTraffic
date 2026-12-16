@@ -950,7 +950,7 @@ tolerate-time-skewness = "3m"
 [network]
   # Use plain UDP DNS instead of DoH (requires mtg >= 2.1.12).
   # DoH in older versions may fail to parse responses in some environments.
-  dns = "udp://8.8.8.8"
+  dns = "udp://$(if [[ ${FT_DNS_CANDIDATE:-0} == 1 ]] || grep -qx FT_MANAGED_DNS=1 "$VLESS_HOME/.env" 2>/dev/null; then echo 127.0.0.1; else echo 8.8.8.8; fi)"
 
 [network.timeout]
   tcp = "5s"

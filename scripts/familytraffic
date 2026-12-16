@@ -177,6 +177,15 @@ cmd_disable_notls() {
 }
 
 # Main command router
+cli_compose() {
+    if grep -qx FT_MANAGED_DNS=1 "$INSTALL_ROOT/.env" 2>/dev/null; then
+        source "$LIB_DIR/managed_compose.sh"
+        managed_compose "$INSTALL_ROOT" 1 "$@"
+    else
+        docker compose "$@"
+    fi
+}
+
 main() {
     # Show help if no arguments
     if [[ $# -eq 0 ]]; then
@@ -533,14 +542,14 @@ main() {
             if jq -e 'any(.inbounds[]; .tag == "http-proxy" or .tag == "socks5-proxy")' "${INSTALL_ROOT}/config/xray_config.json" >/dev/null; then
                 run_proxy_security_reconcile
             else
-                (cd "${INSTALL_ROOT}" && docker compose up -d --no-build)
+                (cd "${INSTALL_ROOT}" && cli_compose up -d --no-build)
             fi
             ;;
 
         stop)
             check_root
             echo "Stopping familyTraffic services..."
-            (cd "${INSTALL_ROOT}" && docker compose down)
+            (cd "${INSTALL_ROOT}" && cli_compose down)
             ;;
 
         restart)
@@ -550,7 +559,7 @@ main() {
             if jq -e 'any(.inbounds[]; .tag == "http-proxy" or .tag == "socks5-proxy")' "${INSTALL_ROOT}/config/xray_config.json" >/dev/null; then
                 run_proxy_security_reconcile
             else
-                (cd "${INSTALL_ROOT}" && docker compose restart)
+                (cd "${INSTALL_ROOT}" && cli_compose restart)
             fi
             ;;
 
@@ -558,9 +567,9 @@ main() {
             check_root
             local service="${1:-}"
             if [[ -z "$service" ]] || [[ "$service" == "all" ]]; then
-                (cd "${INSTALL_ROOT}" && docker compose logs -f --tail=100)
+                (cd "${INSTALL_ROOT}" && cli_compose logs -f --tail=100)
             else
-                (cd "${INSTALL_ROOT}" && docker compose logs -f --tail=100 "$service")
+                (cd "${INSTALL_ROOT}" && cli_compose logs -f --tail=100 "$service")
             fi
             ;;
 

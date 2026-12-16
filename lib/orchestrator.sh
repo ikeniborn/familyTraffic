@@ -26,6 +26,7 @@ set -euo pipefail
 # v5.30: nginx_stream_generator.sh (stream+http) replaced haproxy_config_manager.sh
 SCRIPT_DIR_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR_LIB}/common.sh"
+source "${SCRIPT_DIR_LIB}/managed_compose.sh"
 [[ -f "${SCRIPT_DIR_LIB}/nginx_stream_generator.sh" ]] && source "${SCRIPT_DIR_LIB}/nginx_stream_generator.sh"
 
 # =============================================================================
@@ -728,9 +729,9 @@ EOF
   },
   "dns": {
     "servers": [
-      "${DETECTED_DNS_PRIMARY:-1.1.1.1}",
-      "${DETECTED_DNS_SECONDARY:-8.8.8.8}",
-      "${DETECTED_DNS_TERTIARY:-77.88.8.8}"
+      $(if [[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} == 1 ]]; then echo '"127.0.0.1"'; else
+          printf '"%s", "%s", "%s"' "${DETECTED_DNS_PRIMARY:-1.1.1.1}" "${DETECTED_DNS_SECONDARY:-8.8.8.8}" "${DETECTED_DNS_TERTIARY:-77.88.8.8}"
+        fi)
     ],
     "queryStrategy": "UseIPv4"
   },
@@ -1404,7 +1405,8 @@ deploy_containers() {
 
     # Pull a prebuilt image. Reconciliation itself never pulls or builds.
     echo "  Pulling Docker images..."
-    docker compose pull || {
+    if [[ ${FT_DNS_CANDIDATE:-0} == 1 ]]; then write_dns_override "$INSTALL_ROOT" || return 1; fi
+    managed_compose "$INSTALL_ROOT" "${FT_DNS_CANDIDATE:-0}" pull || {
         echo -e "${RED}Failed to pull Docker images${NC}" >&2
         return 1
     }
@@ -1416,7 +1418,7 @@ deploy_containers() {
         configure_sshd_journal_backend || return 1
         source "$SCRIPT_DIR_LIB/../scripts/familytraffic-security"
         local selected_image selected_id
-        selected_image=$(docker compose config --format json | jq -er '.services.familytraffic.image') || return 1
+        selected_image=$(managed_compose "$INSTALL_ROOT" "${FT_DNS_CANDIDATE:-0}" config --format json | jq -er '.services.familytraffic.image') || return 1
         selected_id=$(docker image inspect --format '{{.Id}}' "$selected_image") || return 1
         security_reconcile "$selected_id" || return 1
     else

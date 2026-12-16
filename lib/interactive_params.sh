@@ -826,7 +826,7 @@ get_server_public_ip() {
     ip=$(curl -s -4 ifconfig.me 2>/dev/null) || \
     ip=$(curl -s -4 icanhazip.com 2>/dev/null) || \
     ip=$(curl -s -4 api.ipify.org 2>/dev/null) || \
-    ip=$(dig +short myip.opendns.com @resolver1.opendns.com 2>/dev/null) || \
+    ip=$([[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} != 1 ]] && dig +short myip.opendns.com @resolver1.opendns.com 2>/dev/null) || \
     ip="Unable to detect"
 
     echo "$ip"
@@ -1128,6 +1128,10 @@ test_dns_server() {
 # v5.25: DNS auto-detection feature
 # =============================================================================
 detect_optimal_dns() {
+    if [[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} == 1 ]]; then
+        DETECTED_DNS_PRIMARY=127.0.0.1 DETECTED_DNS_SECONDARY='' DETECTED_DNS_TERTIARY=''
+        return 0
+    fi
     local test_domain="$1"
 
     echo ""
@@ -1222,6 +1226,10 @@ detect_optimal_dns() {
 # v5.32: Multiple DNS selection (up to 3 servers) with auto-select and fallback
 # =============================================================================
 prompt_dns_selection() {
+    if [[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} == 1 ]]; then
+        DETECTED_DNS_PRIMARY=127.0.0.1 DETECTED_DNS_SECONDARY='' DETECTED_DNS_TERTIARY=''
+        return 0
+    fi
     echo ""
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "${CYAN}[SELECT] Choose DNS Servers (up to 3)${NC}"
