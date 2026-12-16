@@ -1571,3 +1571,24 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     echo -e "${GREEN}All tests passed successfully!${NC}"
     exit 0
 fi
+
+install_dns_dependencies() (
+    if command -v unbound-checkconf && command -v nft && command -v dig && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
+        return 0
+    fi
+    command -v apt-get >/dev/null || return 1
+    local policy=/usr/sbin/policy-rc.d
+    # Never replace an operator's package policy.
+    if [[ -e $policy || -L $policy ]]; then
+        echo 'Install unbound, nftables, dnsutils and ca-certificates under the existing package policy first.' >&2
+        return 1
+    fi
+    trap 'rm -f "$policy"' EXIT
+    trap 'exit 1' INT TERM
+    printf '#!/bin/sh\nexit 101\n' >"$policy" && chmod 755 "$policy" || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unbound nftables dnsutils ca-certificates || return 1
+    systemctl disable unbound.service || return 1
+    if systemctl cat unbound-resolvconf.service >/dev/null 2>&1; then
+        systemctl disable unbound-resolvconf.service || return 1
+    fi
+)
