@@ -236,28 +236,29 @@ source_libraries() {
 #   10. Display sudoers configuration instructions
 ################################################################################
 check_fresh_installation() {
-    if [[ -e /opt/familytraffic/data/users.json || -e /opt/familytraffic/.env || -e /opt/vless/data/users.json ]]; then
-        print_error 'Existing deployment detected. Use the installed management tools and recovery guide.'
-        return 1
-    fi
+    local state choice
+    source "$SCRIPT_DIR/lib/reinstall.sh"
+    state=$(classify_deployment /opt/familytraffic /opt/vless) || return 1
+    [[ $state != fresh ]] || return 0
+    trap - EXIT
+    choice=$(choose_operation "$state") || exit 1
+    [[ $choice != exit ]] || exit 0
+    source_libraries
+    source "$SCRIPT_DIR/lib/deployment_transaction.sh"
+    run_deployment "$choice" /opt/familytraffic
+    exit $?
 }
 
 main() {
     # Display welcome banner
     print_banner
 
+    unset FT_DNS_CANDIDATE FT_MANAGED_DNS BACKUP
     # Step 1: Root privilege check (before sourcing modules)
     print_step 1 "Checking root privileges"
     check_root
     print_success "Running with root privileges"
-    check_fresh_installation || exit 1
-
-    # Run migration (upgrade path: /opt/familytraffic → /opt/familytraffic)
-    if [[ -d /opt/familytraffic ]] && [[ ! -L /opt/familytraffic ]]; then
-        print_message "${COLOR_YELLOW}" "\nDetected legacy /opt/familytraffic installation, running migration..."
-        source "${SCRIPT_DIR}/lib/migrate_rename.sh"
-        migrate_rename
-    fi
+    check_fresh_installation
 
     # Source all library modules
     print_message "${COLOR_BLUE}" "\nLoading installation modules..."
@@ -278,6 +279,11 @@ main() {
 
     # Select and validate the public services before dependency installation or cleanup.
     select_service_mode || exit 1
+    if [[ ${FT_SERVICE_MODE:-vpn} != vpn ]]; then
+        export FT_DNS_CANDIDATE=1
+        echo 'Proxy setup enables host-wide encrypted DNS and blocks non-loopback port 53.'
+        echo 'Docker startup requires the DNS guard. Failed local activation may restore plaintext DNS.'
+    fi
     check_selected_ports || exit 1
 
     # Step 4: Check dependencies
@@ -360,6 +366,11 @@ main() {
     print_step 7 "Collecting installation parameters"
     collect_parameters
     print_success "Parameters collected"
+
+    if [[ -n ${FT_SERVICE_MODE:-} ]]; then
+        source "$SCRIPT_DIR/lib/deployment_transaction.sh"
+        run_deployment fresh "$INSTALL_ROOT"
+    fi
 
     # Establish management access before enabling host protection.
     if ! configure_install_firewall "${SSH_ALLOW_FROM:-}"; then
@@ -469,9 +480,14 @@ LOGROTATE_EOF
     orchestrate_installation
     print_success "Installation orchestration complete"
 
+    if [[ -n ${BACKUP:-} ]]; then
+        phase verifying
+        complete_deployment
+    fi
+
     # Step 9: Verify installation
     print_step 9 "Verifying installation"
-    verify_installation
+    if [[ -z ${BACKUP:-} ]]; then verify_installation; fi
     print_success "Installation verified"
 
     # Step 9.5: Save version file

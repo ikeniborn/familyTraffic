@@ -861,7 +861,7 @@ provision_initial_proxy_user() {
         else
             password=$(generate_proxy_password) || exit 1
         fi
-        add_user_to_json "$username" "" "$password" "" chrome "" proxy || exit 1
+        add_user_to_json "$username" "" "$password" "" chrome "" proxy "" "" "" "${_FT_DEPLOY_LOCK:-}" || exit 1
     ) || return 1
     echo "Initial proxy account saved securely. After installation, use: familytraffic show-user $username"
 }

@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+source "$(dirname "${BASH_SOURCE[0]}")/reinstall_endpoints.sh"
+source "$REINSTALL_LIB/managed_compose.sh"
+source "$REINSTALL_LIB/dns_policy.sh"
+source "$REINSTALL_LIB/fail2ban_setup.sh"
+
+finish_activation() {
+    case "$1" in
+        0) if commit_generation; then return 0; fi
+           restore_generation || return 2
+           return 1 ;;
+        1) restore_generation || return 2
+           return 1 ;;
+        *) retain_pending || return 2
+           return 2 ;;
+    esac
+}
+
+phase() {
+    deployment_snapshot checkpoint "$BACKUP" "$1"
+}
+
+commit_generation() {
+    local env_file=$DEPLOY_ROOT/.env
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        python3 -B - "$REINSTALL_LIB" "$env_file" <<'PY' || return 1
+import sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from deployment_snapshot import atomic
+path = Path(sys.argv[2])
+lines = [line for line in path.read_text().splitlines() if not line.startswith("FT_MANAGED_DNS=")]
+atomic(path, ("\n".join(lines + ["FT_MANAGED_DNS=1"]) + "\n").encode())
+PY
+    fi
+    phase committed || return 1
+    rm -f "$DEPLOY_ROOT/.reinstall-pending" || return 1
+    echo "Deployment verified. Backup: $BACKUP"
+    show_selection
+}
+
+retain_pending() {
+    echo "Verification incomplete. Guard retained. Retry from install.sh. Backup: $BACKUP" >&2
+    phase pending
+}
+
+restore_generation() {
+    local running
+    echo "Restoring from $BACKUP" >&2
+    deployment_snapshot verify "$BACKUP" || return 1
+    phase restoring || return 1
+    if [[ -e $BACKUP/services-started ]]; then
+        running=$(docker ps -aq --filter 'name=^/familytraffic$') || return 1
+        if [[ -n $running ]]; then
+            [[ $(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$running") == "$DEPLOY_ROOT" ]] || return 1
+            docker stop "$running" >/dev/null || return 1
+            if [[ $OPERATION == fresh ]]; then docker rm "$running" >/dev/null || return 1; fi
+        fi
+    fi
+    if [[ -e $BACKUP/dns-started && $SAVED_DNS == 0 ]]; then
+        local unit
+        for unit in familytraffic-unbound familytraffic-dns-guard; do
+            if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit" || return 1; fi
+        done
+    fi
+    deployment_snapshot restore "$BACKUP" || return 1
+    if [[ -e $BACKUP/services-started ]]; then
+        if grep -q '^Status: active' "$BACKUP/ufw"; then
+            ufw --force enable && ufw reload || return 1
+        elif [[ $OPERATION == fresh ]]; then
+            ufw --force disable || return 1
+        fi
+        if [[ -f $BACKUP/jail-active ]]; then
+            fail2ban-client -t >/dev/null && reload_fail2ban || return 1
+        elif [[ $OPERATION == fresh ]] && systemctl is-active --quiet fail2ban; then
+            systemctl stop fail2ban || return 1
+        fi
+        if [[ $OPERATION != fresh ]]; then
+            restore_endpoints "$DEPLOY_ROOT" "$BACKUP" || return 1
+            verify_health || return 1
+        fi
+    fi
+    if [[ -e $BACKUP/dns-started ]]; then dns_restore "$BACKUP" || return 1; fi
+    phase restored || return 1
+    rm -f "$DEPLOY_ROOT/.reinstall-pending" || return 1
+    echo 'Previous deployment restored.' >&2
+}
+
+show_selection() {
+    local key
+    echo "Mode: $FT_SERVICE_MODE"
+    for key in "${ENDPOINT_KEYS[@]}"; do
+        [[ -z ${!key} ]] || echo "$key=${!key}"
+    done
+}
+
+confirm_deployment() {
+    local answer
+    echo "Operation: $1. Services may be interrupted. Backup: $BACKUP"
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        echo 'System-wide Unbound cache and encrypted DNS. Blocks external TCP/UDP 53 for all host applications.'
+        echo 'Docker startup will require the DNS guard. Upstream loss keeps protection pending verification.'
+        if [[ $SAVED_DNS == 0 ]]; then echo 'Rollback may restore plaintext DNS.'; fi
+    else
+        echo 'Preserve the previous host DNS policy.'
+    fi
+    echo 'Local failure triggers rollback. Type YES to continue.'
+    read -rt 90 answer && [[ $answer == YES ]]
+}
+
+deployment_fingerprint() {
+    (cd "$1" && sha256sum .env docker-compose.yml data/users.json config/nginx/nginx.conf config/xray_config.json)
+}
+
+save_inventory() {
+    local root=$DEPLOY_ROOT file
+    local -a paths=("$root"/{.env,config,keys,lib,scripts,data,docker-compose.yml,docker-compose.security.yml,docker-compose.dns.yml}
+        /etc/ufw/{user.rules,user6.rules,ufw.conf} /etc/default/ufw
+        /etc/fail2ban/{jail.d/familytraffic-proxy-auth.conf,filter.d/familytraffic-proxy-auth.conf}
+        /etc/logrotate.d/{familytraffic-proxy-auth,familytraffic-xray}
+        /usr/local/bin/{familytraffic,familytraffic-external-proxy}
+        /usr/local/sbin/{familytraffic-security,familytraffic-mtproxy})
+    for file in /etc/fail2ban/jail.{conf,local} /etc/fail2ban/jail.d/*.{conf,local}; do
+        [[ -f $file && $file != */familytraffic-proxy-auth.conf ]] || continue
+        if grep -Eq '^\[(vless-http|vless-socks5|familytraffic-(socks5|http)(-notls)?)\]' "$file"; then
+            paths+=("$file" "$file.disabled" "$file.ft-security-backup")
+        fi
+    done
+    if [[ $OPERATION == fresh ]]; then
+        paths+=("$root"/{.version,logs,fake-site,docs,tests} /usr/local/lib/familytraffic/acme-hook)
+    fi
+    if [[ -n ${DOMAIN:-} ]]; then
+        [[ $DOMAIN =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+$ ]] || return 1
+        paths+=("/etc/letsencrypt/live/$DOMAIN" "/etc/letsencrypt/archive/$DOMAIN" "/etc/letsencrypt/renewal/$DOMAIN.conf")
+    fi
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then paths+=("${DNS_PATHS[@]}"); fi
+    deployment_snapshot snapshot "$BACKUP" "${paths[@]}" || return 1
+    LC_ALL=C ufw status numbered >"$BACKUP/ufw" || return 1
+    if systemctl is-active --quiet fail2ban; then touch "$BACKUP/jail-active" || return 1; fi
+    printf '%s\n' "$OPERATION" "$SAVED_DNS" "$FT_DNS_CANDIDATE" >"$BACKUP/operation" || return 1
+    mkdir "$BACKUP/stage"
+}
+
+verify_health() {
+    local state
+    for _ in {1..45}; do
+        state=$(docker inspect --format '{{.State.Health.Status}}' familytraffic) || return 1
+        [[ $state != healthy ]] || return 0
+        [[ $state == starting ]] || return 1
+        sleep 2
+    done
+    echo 'Container health check timed out' >&2
+    return 1
+}
+
+check_generation() {
+    local name=example.org connection peer ssh_port status
+    load_service_settings "$DEPLOY_ROOT" || return 1
+    verify_selected_listeners || return 1
+    if [[ -n $FT_VLESS_PUBLIC_PORT ]]; then
+        docker exec familytraffic /usr/bin/xray run -test -config /etc/xray/config.json >/dev/null 2>&1 || return 1
+        docker exec familytraffic nginx -t >/dev/null 2>&1 || return 1
+        ss -H -ltn 'sport = :8443' | grep -q . || return 1
+        LC_ALL=C ufw status | grep -Eq "^$FT_VLESS_PUBLIC_PORT/tcp +ALLOW" || return 1
+    fi
+    connection=$(current_ssh_connection) || return 1
+    if [[ -n $connection ]]; then
+        peer=${connection%% *}
+        ssh_port=${connection##* }
+        verify_ssh_firewall_rules "$peer" "$ssh_port" || return 1
+    fi
+    if [[ $OPERATION != fresh ]]; then
+        cmp "$BACKUP/stage/data/users.json" "$DEPLOY_ROOT/data/users.json" || return 1
+        diff -qr --no-dereference "$BACKUP/stage/data/clients" "$DEPLOY_ROOT/data/clients" |
+            grep -v "^Only in $DEPLOY_ROOT/data/clients" >"$BACKUP/export-diff" || true
+        [[ ! -s $BACKUP/export-diff ]] || return 1
+    fi
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        dns_check "$name" || return $?
+        if ! managed_container_dns "$name"; then
+            dns_check "$name" || return $?
+            return 1
+        fi
+    fi
+    verify_health || return 1
+    if [[ $OPERATION == fresh ]]; then
+        verify_installation || return 1
+    fi
+    if [[ $FT_SERVICE_MODE != vpn ]]; then
+        security_inspect || return 1
+        if [[ -z ${SECURITY_WORK:-} ]]; then SECURITY_WORK=$(mktemp -d) || return 1; fi
+        if ! security_verify_traffic; then
+            if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+                dns_check example.com || { status=$?; return "$status"; }
+            fi
+            return 1
+        fi
+        sed '/^proxy-user = /d' "$SECURITY_WORK/probe.curl" >"$SECURITY_WORK/anonymous.curl" || return 1
+        [[ $(curl --config "$SECURITY_WORK/anonymous.curl" --noproxy '' --silent --max-time 10 \
+            --output /dev/null --write-out '%{http_connect}' https://example.com/) == 407 ]] || return 1
+    fi
+    return 0
+}
+
+complete_deployment() {
+    local status=0
+    check_generation || status=$?
+    settle_deployment "$status"
+}
+
+settle_deployment() {
+    local status=0
+    trap - EXIT
+    trap '' INT TERM HUP
+    finish_activation "$1" || status=$?
+    security_cleanup
+    if [[ $status == 2 ]]; then echo "Unfinished operation. Review $BACKUP/state.json before retry." >&2; fi
+    trap - INT TERM HUP
+    return "$status"
+}
+
+resume_deployment() {
+    local choice=$1 state
+    local -a saved
+    BACKUP=$(cat "$DEPLOY_ROOT/.reinstall-pending") || return 1
+    [[ $BACKUP =~ ^/var/backups/familytraffic/[a-f0-9-]{36}$ ]] || return 1
+    deployment_snapshot verify "$BACKUP" || return 1
+    mapfile -t saved <"$BACKUP/operation" || return 1
+    OPERATION=${saved[0]} SAVED_DNS=${saved[1]} FT_DNS_CANDIDATE=${saved[2]}
+    state=$(jq -er .phase "$BACKUP/state.json") || return 1
+    echo "Last checkpoint: $state"
+    if [[ $choice == retry && $state != pending ]]; then
+        echo 'Only explicit restoration is available at this checkpoint.' >&2
+        return 1
+    fi
+    confirm_deployment "$choice" || return 0
+    lock_deployment || return 1
+    export _FT_DEPLOY_LOCK=locked
+    [[ $(cat "$DEPLOY_ROOT/.reinstall-pending") == "$BACKUP" ]] || return 1
+    if [[ $choice == restore ]]; then restore_generation; else complete_deployment; fi
+}
+
+run_deployment() {
+    local choice=$1 key inspected='' stage image
+    DEPLOY_ROOT=$2
+    OPERATION=$choice
+    SAVED_DNS=0
+    export FT_DNS_CANDIDATE=0
+    case "$choice" in
+        restore|retry) resume_deployment "$choice"; return ;;
+        recover|reinstall)
+            inspected=$(deployment_fingerprint "$DEPLOY_ROOT") || return 1
+            load_service_settings "$DEPLOY_ROOT" || return 1
+            SAVED_DNS=$FT_MANAGED_DNS
+            DOMAIN=$(sed -n 's/^DOMAIN=//p' "$DEPLOY_ROOT/.env")
+            echo "Saved settings (managed DNS: $SAVED_DNS)"
+            show_selection
+            if [[ $choice == reinstall ]]; then
+                for key in "${ENDPOINT_KEYS[@]}"; do
+                    [[ -z ${!key} ]] || prompt_service_port "$key" "$key" "${!key}" || return 0
+                done
+            fi
+            preflight_ports "$DEPLOY_ROOT" || return 1 ;;
+        fresh) ;;
+        *) return 1 ;;
+    esac
+    if [[ $FT_SERVICE_MODE != vpn && ( $choice != recover || $SAVED_DNS == 1 ) ]]; then FT_DNS_CANDIDATE=1; fi
+    BACKUP="/var/backups/familytraffic/$(cat /proc/sys/kernel/random/uuid)"
+    if [[ $choice != fresh ]]; then
+        echo 'Selected settings'
+        show_selection
+        confirm_deployment "$choice" || return 0
+    fi
+    lock_deployment || return 1
+    export _FT_DEPLOY_LOCK=locked
+    [[ ! -L $DEPLOY_ROOT && ! -e $DEPLOY_ROOT/.reinstall-pending && ! -L $DEPLOY_ROOT/.reinstall-pending ]] || return 1
+    if [[ $choice == fresh ]]; then
+        [[ $(classify_deployment "$DEPLOY_ROOT" /opt/vless) == fresh ]] || return 1
+        [[ -z $(docker ps -aq --filter 'name=^/familytraffic$') ]] || return 1
+    else
+        [[ $(deployment_fingerprint "$DEPLOY_ROOT") == "$inspected" ]] || return 1
+        preflight_ports "$DEPLOY_ROOT" || return 1
+        [[ $(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' familytraffic) == "$DEPLOY_ROOT" ]] || return 1
+        image=$(docker inspect --format '{{.Image}}' familytraffic) || return 1
+        [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+    fi
+    [[ ! -L /var/backups/familytraffic ]] || return 1
+    install -d -m 700 /var/backups/familytraffic || return 1
+    save_inventory || return 1
+    stage=$BACKUP/stage
+    echo "Backup: $BACKUP"
+    if [[ $choice != fresh ]]; then
+        echo "$image" >"$BACKUP/image" || return 1
+        stage_endpoints "$DEPLOY_ROOT" "$stage" || return 1
+        if [[ $FT_DNS_CANDIDATE == 1 ]]; then stage_dns_consumers "$DEPLOY_ROOT" "$stage" || return 1; fi
+        validate_staged_endpoints "$DEPLOY_ROOT" "$stage" "$image" || { security_cleanup; return 1; }
+    fi
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        readlink -f /etc/resolv.conf >"$BACKUP/resolv-target" || return 1
+        cp /etc/resolv.conf "$BACKUP/resolv-content" || return 1
+        dns_prepare "$stage" && dns_guard_preflight "$stage" && dns_profiles "$BACKUP" || return 1
+    fi
+    deployment_snapshot unchanged "$BACKUP" || return 1
+    if [[ $choice != fresh ]]; then
+        preflight_ports "$DEPLOY_ROOT" || return 1
+        [[ $(docker inspect --format '{{.Image}}' familytraffic) == "$image" ]] || return 1
+    fi
+    mkdir -p "$DEPLOY_ROOT" || return 1
+    (umask 077; set -C; echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending") || return 1
+    trap 'settle_deployment 1 || exit $?' EXIT
+    trap 'exit 1' INT TERM HUP
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        phase applying-dns && touch "$BACKUP/dns-started" || return 1
+        dns_activate "$stage" "$BACKUP" || return 1
+        export FT_MANAGED_DNS=1
+        if [[ $choice != fresh ]]; then write_dns_override "$DEPLOY_ROOT" || return 1; fi
+    fi
+    phase applying-services && touch "$BACKUP/services-started" || return 1
+    if [[ $choice == fresh ]]; then return 0; fi
+    apply_endpoints "$DEPLOY_ROOT" "$stage" || return 1
+    install_cli_tools || return 1
+    phase verifying || return 1
+    complete_deployment
+}
