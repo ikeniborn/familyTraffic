@@ -128,7 +128,8 @@ deployment_fingerprint() {
 }
 
 save_inventory() {
-    local root=$DEPLOY_ROOT file
+    local root=$DEPLOY_ROOT file owner links=''
+    local -A overrides=()
     local -a paths=("$root"/{.env,config,keys,lib,scripts,data,docker-compose.yml,docker-compose.security.yml,docker-compose.dns.yml}
         /etc/ufw/{user.rules,user6.rules,ufw.conf} /etc/default/ufw
         /etc/fail2ban/{jail.d/familytraffic-proxy-auth.conf,filter.d/familytraffic-proxy-auth.conf}
@@ -149,8 +150,18 @@ save_inventory() {
         [[ $DOMAIN =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+$ ]] || return 1
         paths+=("/etc/letsencrypt/live/$DOMAIN" "/etc/letsencrypt/archive/$DOMAIN" "/etc/letsencrypt/renewal/$DOMAIN.conf")
     fi
-    if [[ $FT_DNS_CANDIDATE == 1 ]]; then paths+=("${DNS_PATHS[@]}"); fi
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        paths+=("${DNS_PATHS[@]}")
+        owner=$(dns_owner) || return 1
+        if [[ $owner == resolved-links ]]; then
+            links=$(dns_link_profiles) || return 1
+            # A single network file can cover several interfaces.
+            while IFS='|' read -r _ _ file _; do overrides["$file"]=1; done <<< "$links"
+            paths+=("${!overrides[@]}")
+        fi
+    fi
     deployment_snapshot snapshot "$BACKUP" "${paths[@]}" || return 1
+    if [[ -n $links ]]; then printf '%s\n' "$links" >"$BACKUP/profiles" || return 1; fi
     LC_ALL=C ufw status numbered >"$BACKUP/ufw" || return 1
     if systemctl is-active --quiet fail2ban; then touch "$BACKUP/jail-active" || return 1; fi
     printf '%s\n' "$OPERATION" "$SAVED_DNS" "$FT_DNS_CANDIDATE" >"$BACKUP/operation" || return 1

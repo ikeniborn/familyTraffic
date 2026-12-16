@@ -6,7 +6,7 @@ dns_probe() {
 }
 
 dns_owner() {
-    local target domains
+    local target domains servers
     target=$(readlink -f /etc/resolv.conf) || return 1
     case "$target" in
         /etc/resolv.conf) [[ -f $target ]] || return 1 ;;
@@ -21,9 +21,17 @@ dns_owner() {
             echo 'Review split DNS before activation' >&2
             return 1
         fi
-        if ! systemctl is-active --quiet NetworkManager && resolvectl dns | grep -Eq '^Link .*: .+'; then
-            echo 'Unsupported per-link DNS owner' >&2
-            return 1
+        if ! systemctl is-active --quiet NetworkManager; then
+            servers=$(LC_ALL=C resolvectl dns) || return 1
+            if grep -Eq '^Link .*:[[:space:]]+[^[:space:]]' <<<"$servers"; then
+                if [[ $target == /run/systemd/resolve/* ]] &&
+                    { systemctl is-active --quiet systemd-networkd || systemctl is-active --quiet networking; }; then
+                    echo resolved-links
+                    return 0
+                fi
+                echo 'Unsupported per-link DNS owner' >&2
+                return 1
+            fi
         fi
     fi
     if systemctl is-active --quiet NetworkManager; then
@@ -38,7 +46,8 @@ dns_owner() {
 }
 
 dns_prepare() {
-    local stage=$1 ipv6='' sockets
+    local stage=$1 sockets
+    local -a options=()
     dns_owner >"$stage/owner" || return 1
     [[ $(timedatectl show -p NTPSynchronized --value) == yes ]] || { echo 'Synchronize host time first' >&2; return 1; }
     sockets=$(ss -H -luntp 'sport = :53') || return 1
@@ -56,8 +65,9 @@ dns_prepare() {
     fi
     install_dns_dependencies || return 1
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || return 1
-    if ip -6 addr show dev lo | grep -q 'inet6 ::1/'; then ipv6=ipv6; fi
-    python3 "$DNS_LIB/managed_dns.py" render "$ipv6" >"$stage/unbound.conf" || return 1
+    if ip -6 addr show dev lo | grep -q 'inet6 ::1/'; then options+=(ipv6); fi
+    if unbound-checkconf -o discard-timeout /dev/null >/dev/null 2>&1; then options+=(discard-timeout); fi
+    python3 "$DNS_LIB/managed_dns.py" render "${options[@]}" >"$stage/unbound.conf" || return 1
     unbound-checkconf "$stage/unbound.conf" || return 1
     dns_probe example.org
 }

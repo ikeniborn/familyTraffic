@@ -38,8 +38,41 @@ Check time synchronization, the system CA store, TCP 853 access, and available R
 The installer refuses unsupported resolver owners, conflicting listeners, split DNS or incompatible firewall management.
 It supports static resolver files and compatible NetworkManager and systemd-resolved configurations.
 Review the active profiles before proceeding. Automatic DNS from DHCP is ignored on managed profiles.
+On NetworkManager hosts, keep DNS settings in the active connection profile.
+A separate Netplan override can add external servers back to that profile and trigger a rollback.
+
+On a Netplan host with systemd-networkd and systemd-resolved, the installer checks each interface that supplies DNS.
+The active network profile must be visible in the JSON output of networkctl.
+The installer saves the current DNS addresses and backs up each affected drop-in before activation.
+It applies loopback DNS to the running link with resolvectl. It does not restart the link or edit Netplan YAML.
+For subsequent boots, it installs `/etc/systemd/network/<profile>.network.d/99-familytraffic-dns.conf`.
+This file disables DNS from DHCPv4, DHCPv6 and IPv6 router advertisements. Other network settings stay in effect.
+
+On an ifupdown host, a running networkd service can report the active interface as unmanaged.
+The installer checks the ifupdown state and the executable resolved hook in `/etc/network/if-up.d/`.
+It supports a single static IPv4 stanza per affected interface in the root-owned file `/etc/network/interfaces`.
+The stanza must have one `dns-nameservers` line that matches the active link DNS.
+The installer tests the proposed change with ifquery and backs up the file before activation.
+It replaces only the DNS line and updates the running resolver without cycling the link.
+Rollback restores the original file and the previous DNS addresses.
+
+If the installer reports `Unsupported per-link DNS owner`, inspect the resolver and link ownership from the current SSH session.
+
+```bash
+readlink -f /etc/resolv.conf
+resolvectl dns
+resolvectl domain
+networkctl --json=short list
+if command -v ifquery >/dev/null; then ifquery --no-mappings --state; fi
+```
+
+Resolve unknown owners, conflicting overrides or split DNS requirements before retrying.
+Keep the resolver symlink and backup intact. A failure during this check occurs before DNS activation.
 
 The RRset and message caches are sized at 64 MiB and 32 MiB. Allow additional memory for the process and other services.
+If Unbound supports `discard-timeout`, the installer sets it to 4,000 ms to match the local lookup check.
+This keeps a local UDP client eligible for a reply while Unbound tries another encrypted provider.
+The [Unbound manual](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#unbound-conf-discard-timeout) explains why a late upstream answer can arrive after the local client has been dropped.
 After refresh failure or delay, an eligible entry can remain usable for at most 86,400 seconds past expiry.
 Entries can be evicted earlier. Restarting Unbound clears the cache.
 The dedicated nftables output table blocks external UDP and TCP destination port 53 over IPv4 and IPv6.
@@ -48,6 +81,8 @@ The table leaves forwarded networks and SSH input rules alone. Docker startup re
 Client DNS settings and the route to the proxy remain independent of this host policy.
 
 If encrypted providers stop responding, uncached queries can fail. The guard stays active.
+After a complete outage, Unbound can temporarily return `SERVFAIL` while it retries the providers.
+Check a fresh name again after connectivity returns. Keep the DNS guard active during recovery.
 Exit status 2 during verification indicates unfinished work. Read the reported backup's `state.json`.
 Keep the `.reinstall-pending` marker. Run the installer again in a terminal.
 Choose 2 to retry verification after an outage. A retry may restart Unbound to clear failed upstream state.
@@ -200,8 +235,17 @@ The installer stores exclusions in `/etc/fail2ban/jail.d/zz-familytraffic-allowl
 
 Use a dedicated Ubuntu 24.04 cloud image in qcow2 format. Never attach a production disk.
 Prepare a test-only SSH key for the cloud image's ubuntu account. The guest account needs passwordless sudo.
-Use NetworkManager with the DHCP connection named netplan-ens3, systemd-resolved, no swap and no automatic package upgrades.
-Before isolation, install docker.io, docker-compose-v2, dnsutils, ufw, nftables, tcpdump, unbound, jq, fail2ban, qrencode, certbot, network-manager and openssl.
+Use systemd-resolved on ens3, no swap and no automatic package upgrades.
+Run the suite on separate images for networkd, NetworkManager and static ifupdown.
+Use DHCP on the first two images. Name the NetworkManager connection netplan-ens3.
+Give the test profile the addresses `192.0.2.53` and `2001:db8::53` as DNS servers before shutdown.
+Use Netplan on the networkd base. On the NetworkManager base, set these addresses with nmcli on the named connection.
+Restricted QEMU networking can omit DNS from its DHCP lease. The networkd test needs an existing per-link DNS setting.
+On the third image, configure ens3 in `/etc/network/interfaces` with address `10.0.2.15/24` and gateway `10.0.2.2`.
+Use the ifupdown resolved hook and one `dns-nameservers` line with two IPv4 addresses.
+Keep networkd active with no matching profile for ens3. Confirm that ifquery reports `ens3=ens3` in its state output.
+Before isolation, install docker.io, docker-compose-v2, dnsutils, ufw, nftables, tcpdump, unbound, jq, fail2ban, qrencode, certbot and openssl.
+Install network-manager only on the NetworkManager base.
 Disable the stock Unbound unit. Load the reviewed local familytraffic:proxy-security image into the guest.
 Shut down the guest and make the base read-only. Point FT_TEST_BASE and FT_TEST_KEY at that image and the test private key.
 Keep both files outside the checkout. The runner needs qemu-img, qemu-system-x86_64, tar and the OpenSSH client.

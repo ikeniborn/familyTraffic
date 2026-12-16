@@ -24,6 +24,9 @@ class Resolver(socketserver.StreamRequestHandler):
             record = query[end:end+2] == b"\x00\x01"
             with (ROOT / "queries").open("a") as log:
                 print(self.server.server_address[0], qname.hex(), file=log)
+            if qname == b"\x07delayed\x07example":
+                # Exceed the default UDP discard interval on patched Unbound releases.
+                time.sleep(2.2)
             ttl = 2 if b"stale" in qname else 300
             response = query[:2] + struct.pack("!5H", 0x8180, 1, int(record), 0, 0) + query[12:end+4]
             if record:
