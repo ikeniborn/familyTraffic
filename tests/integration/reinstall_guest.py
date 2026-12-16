@@ -384,8 +384,16 @@ journalctl -u familytraffic-unbound --no-pager -o cat | sed -nE 's/.* queries, (
         time.sleep(6)
         vm.wait()
         check("boot", "systemctl is-active --quiet familytraffic-dns-guard; nft list table inet familytraffic_dns")
+        check("capture after reboot", CAPTURE)
         check("restore peer", SETUP)
-        check("capture after reboot", CAPTURE+CHECK_GUARD)
+        # A static guest can query before the peer exists. Keep capturing during Unbound's retry interval.
+        check("automatic DNS recovery", r"""
+cd /root/src
+source lib/dns_policy.sh
+dns_local_ok
+timeout 30 bash -c 'until getent ahostsv4 "boot-$(date +%s%N).example" | grep -q 93.184.216.34; do sleep 1; done'
+""")
+        check("post-boot guard", CHECK_GUARD)
         evidence["external_port_53_packets"] = packets + int(check("finish capture", STOP))
         evidence["cases"][5] = True
     print(evidence, flush=True)

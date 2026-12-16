@@ -81,6 +81,8 @@ The table leaves forwarded networks and SSH input rules alone. Docker startup re
 Client DNS settings and the route to the proxy remain independent of this host policy.
 
 If encrypted providers stop responding, uncached queries can fail. The guard stays active.
+After a complete outage, Unbound can temporarily return `SERVFAIL` while it retries the providers.
+Check a fresh name again after connectivity returns. Keep the DNS guard active during recovery.
 Exit status 2 during verification indicates unfinished work. Read the reported backup's `state.json`.
 Keep the `.reinstall-pending` marker. Run the installer again in a terminal.
 Choose 2 to retry verification after an outage. A retry may restart Unbound to clear failed upstream state.
