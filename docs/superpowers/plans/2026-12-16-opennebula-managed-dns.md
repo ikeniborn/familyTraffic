@@ -22,6 +22,13 @@ review:
       fix: "Wait for the changed synthetic nameserver and release of the agent lock before checking the resolver."
       verdict: fixed
       verdict_at: 2026-12-16
+result_check:
+  verdict: OK
+  source: plan
+  plan_hash: 62d74787c4327f1c
+  last_run: 2026-12-16
+  reviewed: true
+  docs_checked: true
 ---
 # OpenNebula Managed DNS Implementation Plan
 
