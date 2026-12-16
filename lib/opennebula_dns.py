@@ -1,16 +1,26 @@
-"""Identify the supported OpenNebula guest without sourcing provider metadata."""
+"""Validate OpenNebula ownership and render the guest's managed resolver."""
 import configparser
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
 
+if __package__:
+    from .managed_dns import render_unbound, valid_domain
+else:
+    from managed_dns import render_unbound, valid_domain
+
 
 HOOKS = ('/etc/one-context.d/loc-11-familytraffic-dns', '/etc/one-context.d/net-16-familytraffic-dns')
 DROPIN = '/etc/systemd/resolved.conf.d/99-familytraffic.conf'
+UNBOUND = '/etc/unbound/familytraffic.conf'
+SERVICE_FILES = ('/etc/familytraffic-dns.nft', '/etc/systemd/system/familytraffic-unbound.service',
+                 '/etc/systemd/system/familytraffic-dns-guard.service',
+                 '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf')
 NETPLAN = '/etc/netplan/50-one-context.yaml'
 SERVICES = ('one-context-local', 'one-context-online', 'one-context',
             'systemd-networkd', 'systemd-resolved', 'NetworkManager')
@@ -27,11 +37,80 @@ def require(condition, message):
 
 
 def suffix(fqdn):
-    labels = fqdn.split('.')
-    require(len(fqdn) <= 253 and len(labels) >= 3 and all(
-        re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', label)
-        for label in labels), 'Invalid assigned hostname')
+    require(valid_domain(fqdn, min_labels=3), 'Invalid assigned hostname')
     return fqdn.split('.', 1)[1]
+
+
+def render_hook(fqdn):
+    domain = suffix(fqdn)
+    return rf"""#!/bin/bash -p
+PATH=/usr/bin:/bin
+export LC_ALL=C
+resolver=/etc/resolv.conf
+directory=${{resolver%/*}}
+
+conflict() {{
+    echo 'OpenNebula DNS conflict. Check the hostname, network settings and resolver file.' >&2
+    exit 1
+}}
+
+[[ $SET_HOSTNAME == '{fqdn}' && -z $SEARCH_DOMAIN ]] || conflict
+for key in "${{!ETH@}}"; do
+    value=${{!key}}
+    if [[ $key =~ ^ETH[0-9]+_SEARCH_DOMAIN$ ]]; then
+        [[ -z $value ]] || conflict
+    elif [[ $key =~ ^ETH[0-9]+_METHOD$ ]]; then
+        [[ -z $value || $value == static ]] || conflict
+    elif [[ $key =~ ^ETH[0-9]+_IP6_METHOD$ ]]; then
+        [[ -z $value || $value == static || $value == disable ]] || conflict
+    fi
+done
+
+[[ -d $directory && -O $directory && ! -L $directory ]] || conflict
+[[ $(stat -c '%a' "$directory") == 7[0145][0145] ]] || conflict
+[[ -f $resolver && -O $resolver && ! -L $resolver ]] || conflict
+[[ $(stat -c '%a:%h' "$resolver") == [46][04][04]:1 ]] || conflict
+awk '$1 == "search" || ($1 == "domain" && (++n > 1 || NF != 2 || $2 != "{domain}")) {{exit 1}}' "$resolver" || conflict
+
+temporary=$(mktemp "$directory/.familytraffic-resolver.XXXXXX") || exit 1
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+printf 'nameserver 127.0.0.1\ndomain %s\n' '{domain}' >"$temporary" || exit 1
+chmod 644 "$temporary" && mv -fT "$temporary" "$resolver"
+"""
+
+
+def provider_files(fqdn):
+    domain = suffix(fqdn)
+    hook = render_hook(fqdn)
+    resolved = f"""[Resolve]
+DNS=
+DNS=127.0.0.2
+FallbackDNS=
+Domains=
+Domains=~. {domain}
+DNSStubListenerExtra=127.0.0.1
+ResolveUnicastSingleLabel=no
+LLMNR=no
+MulticastDNS=no
+Cache=no
+"""
+    return {
+        DROPIN: (resolved, 0o644),
+        '/etc/resolv.conf': (f'nameserver 127.0.0.1\ndomain {domain}\n', 0o644),
+        **{path: (hook, 0o755) for path in HOOKS},
+    }
+
+
+def render(fqdn, stage):
+    info = stage.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+            'Unsafe staging directory')
+    for path, (content, mode) in provider_files(fqdn).items():
+        name = 'resolved.conf' if path == DROPIN else Path(path).name
+        with (stage / name).open('xb') as output:
+            output.write(content.encode())
+            os.fchmod(output.fileno(), mode)
 
 
 def context(text: str):
@@ -224,47 +303,87 @@ def global_values(field, links):
     return tuple(lines[0][7:].split())
 
 
-def listeners():
-    expected = {(proto, addr) for proto in ('tcp', 'udp') for addr in ('127.0.0.53', '127.0.0.54')}
+def service_pid(unit):
+    pid = run('systemctl', 'show', '-p', 'MainPID', '--value', unit)
+    require(re.fullmatch(r'[1-9][0-9]*', pid), 'Missing active DNS service process')
+    return pid
+
+
+def listeners(managed):
+    stub = ('systemd-resolve', service_pid('systemd-resolved'))
+    owners = {'127.0.0.53': stub, '127.0.0.54': stub}
+    if managed:
+        owners['127.0.0.1'] = stub
+        owners['127.0.0.2'] = ('unbound', service_pid('familytraffic-unbound'))
+    expected = {(proto, state, addr): owner for proto, state in (('tcp', 'LISTEN'), ('udp', 'UNCONN'))
+                for addr, owner in owners.items()}
     for line in run('ss', '-H', '-luntp', 'sport = :53').splitlines():
-        fields = line.split(maxsplit=6)
-        require(len(fields) == 7 and re.fullmatch(r'users:\(\("systemd-resolve",pid=\d+,fd=\d+\)\)', fields[6]),
-                'Unexpected DNS listener owner')
-        key = fields[0], fields[4].removesuffix(':53').removesuffix('%lo')
-        require(key in expected, 'Unexpected DNS listener')
-        expected.remove(key)
-    require(not expected, 'Missing resolved stub listener')
+        fields = line.strip().split(maxsplit=6)
+        require(len(fields) == 7 and fields[4].endswith(':53'), 'Malformed DNS listener')
+        key = fields[0], fields[1], fields[4].removesuffix(':53').removesuffix('%lo')
+        process = re.fullmatch(r'users:\(\("([^"]+)",pid=([0-9]+),fd=[0-9]+\)\)', fields[6])
+        require(process and process.groups() == expected.pop(key, None), 'Unexpected DNS listener or owner')
+    require(not expected, 'Missing local DNS listener')
 
 
-def owner(managed: bool) -> str:
-    require(not managed, 'Cannot verify a saved installation')
-    fqdn, servers = guest()
-    domain = suffix(fqdn)
-    links = network()
-    for path in (*HOOKS, DROPIN, '/etc/unbound/familytraffic.conf', '/etc/familytraffic-dns.nft',
-                 '/etc/systemd/system/familytraffic-unbound.service',
-                 '/etc/systemd/system/familytraffic-dns-guard.service',
-                 '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf'):
+def check_managed(fqdn):
+    files = provider_files(fqdn)
+    for path in SERVICE_FILES:
+        trusted(Path(path))
+    for name, (content, mode) in files.items():
+        path = Path(name)
+        require(stat.S_IMODE(trusted(path).st_mode) == mode and path.read_bytes() == content.encode(),
+                'Managed resolver file or provider hook changed')
+    cache = Path(UNBOUND)
+    require(stat.S_IMODE(trusted(cache).st_mode) == 0o644, 'Unexpected Unbound file permissions')
+    config = cache.read_bytes()
+    require(any(config == render_unbound(local_suffix=suffix(fqdn), supports_discard_timeout=supported).encode()
+                for supported in (False, True)), 'Unexpected managed Unbound configuration')
+    return files[DROPIN][0].splitlines()
+
+
+def check_initial(servers, domain):
+    for path in (*HOOKS, DROPIN, UNBOUND, *SERVICE_FILES):
         try:
             trusted(Path(path))
         except FileNotFoundError:
             continue
         raise Conflict('Existing managed DNS file or hook')
-    settings = run('systemd-analyze', 'cat-config', 'systemd/resolved.conf')
-    require([line.strip() for line in settings.splitlines() if line.strip() and not line.strip().startswith(('#', ';'))]
-            == ['[Resolve]'], 'Unexpected resolved configuration')
     resolver = [line.split() for line in read('/etc/resolv.conf').splitlines() if line.strip()]
     require(resolver == [['nameserver', ip] for ip in servers] + [['domain', domain]],
             'Resolver file differs from provider assignment')
+
+
+def owner(managed: bool) -> str:
+    fqdn, servers = guest()
+    domain = suffix(fqdn)
+    links = network()
+    expected = ['[Resolve]']
+    if managed:
+        try:
+            expected.extend(check_managed(fqdn))
+        except FileNotFoundError:
+            raise Conflict('Missing managed DNS file or provider hook') from None
+        servers = ('127.0.0.2',)
+        domains = ((domain, '~.'), ('~.', domain))
+    else:
+        check_initial(servers, domain)
+        domains = ((), (domain,))
+    settings = run('systemd-analyze', 'cat-config', 'systemd/resolved.conf')
+    require([line.strip() for line in settings.splitlines() if line.strip() and not line.strip().startswith(('#', ';'))]
+            == expected, 'Unexpected resolved configuration')
     require(global_values('dns', links) == servers, 'Unexpected global resolver servers')
-    require(global_values('domain', links) in ((), (domain,)), 'Unexpected global resolver domain')
-    listeners()
+    require(global_values('domain', links) in domains, 'Unexpected global resolver domain')
+    listeners(managed)
     return 'opennebula:' + fqdn
 
 
 def main(args):
     try:
-        require(args in (['owner', '0'], ['owner', '1']), 'Expected owner 0 or 1')
+        if len(args) == 3 and args[0] == 'render':
+            render(args[1], Path(args[2]))
+            return 0
+        require(args in (['owner', '0'], ['owner', '1']), 'Expected owner or render')
         print(owner(args[1] == '1'))
         return 0
     except (ValueError, OSError, configparser.Error) as error:

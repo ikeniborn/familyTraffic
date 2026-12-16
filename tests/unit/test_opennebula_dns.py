@@ -1,13 +1,17 @@
 import io
 import json
+import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from lib import opennebula_dns as dns
+from lib import managed_dns, opennebula_dns as dns
 
 
 CONTEXT = """SET_HOSTNAME='node.edge.example'
@@ -16,6 +20,7 @@ ETH0_IP6_METHOD=''
 ETH0_DNS='192.0.2.2 192.0.2.3'
 ETH0_SEARCH_DOMAIN=''
 ETH1_METHOD='static'
+ETH1_IP6_METHOD=''
 ETH1_DNS=''
 ETH1_SEARCH_DOMAIN=''
 SSH_PUBLIC_KEY='private-fixture'
@@ -38,6 +43,23 @@ network:
         - 198.51.100.10/24
 """
 RESOLVER = 'nameserver 192.0.2.2\nnameserver 192.0.2.3\ndomain edge.example\n'
+MANAGED_RESOLVER = 'nameserver 127.0.0.1\ndomain edge.example\n'
+RESOLVED = """[Resolve]
+DNS=
+DNS=127.0.0.2
+FallbackDNS=
+Domains=
+Domains=~. edge.example
+DNSStubListenerExtra=127.0.0.1
+ResolveUnicastSingleLabel=no
+LLMNR=no
+MulticastDNS=no
+Cache=no
+"""
+LOCAL_HOOK = 'loc-11-familytraffic-dns'
+NETWORK_HOOK = 'net-16-familytraffic-dns'
+RESOLVED_PID = ('systemctl', 'show', '-p', 'MainPID', '--value', 'systemd-resolved')
+UNBOUND_PID = ('systemctl', 'show', '-p', 'MainPID', '--value', 'familytraffic-unbound')
 LINKS = '\nLink 2 (ens3):\nLink 3 (ens4):\nLink 4 (docker0):\n'
 SERVICES = ('systemctl', 'is-active', 'one-context-local', 'one-context-online',
             'one-context', 'systemd-networkd', 'systemd-resolved', 'NetworkManager')
@@ -83,7 +105,7 @@ class ContextTest(unittest.TestCase):
                       CONTEXT.replace("'static'", "'dhcp'"),
                       CONTEXT.replace("ETH0_SEARCH_DOMAIN=''", "ETH0_SEARCH_DOMAIN='other.example'"),
                       CONTEXT + "SEARCH_DOMAIN='other.example'\n",
-                      CONTEXT + "ETH1_IP6_METHOD='auto'\n",
+                      CONTEXT.replace("ETH1_IP6_METHOD=''", "ETH1_IP6_METHOD='auto'"),
                       CONTEXT + "ETH0_DNS='192.0.2.2'\n",
                       CONTEXT + "SET_HOSTNAME='node.edge.example'\n",
                       CONTEXT + "DNS=\"$(hostname)\"\n",
@@ -92,6 +114,109 @@ class ContextTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError) as error:
                 dns.context(value)
             self.assertNotIn('private-fixture', str(error.exception))
+
+
+class RenderTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.stage = Path(root.name) / 'stage'
+        self.stage.mkdir(mode=0o700)
+        self.resolver = Path(root.name) / 'test resolver.conf'
+        self.resolver.write_text(RESOLVER)
+        self.resolver.chmod(0o644)
+
+    def render(self, name='node.edge.example'):
+        return subprocess.run([sys.executable, '-B', dns.__file__, 'render', name, self.stage],
+                              text=True, capture_output=True)
+
+    def test_renders_only_the_four_required_files(self):
+        result = self.render()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({p.name: stat.S_IMODE(p.stat().st_mode) for p in self.stage.iterdir()},
+                         {'resolved.conf': 0o644, 'resolv.conf': 0o644, LOCAL_HOOK: 0o755, NETWORK_HOOK: 0o755})
+        self.assertEqual((self.stage / 'resolved.conf').read_text(), RESOLVED)
+        self.assertEqual((self.stage / 'resolv.conf').read_text(), MANAGED_RESOLVER)
+
+    def test_rejects_unsafe_render_inputs(self):
+        self.stage.chmod(0o777)
+        self.assertNotEqual(self.render().returncode, 0)
+        self.stage.chmod(0o700)
+        for name in ('node.example', 'node.edge.example\n', "node.';exit 1;.example"):
+            result = self.render(name)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(name, result.stderr)
+            self.assertEqual(list(self.stage.iterdir()), [])
+        (self.stage / 'resolved.conf').symlink_to(self.resolver)
+        self.assertNotEqual(self.render().returncode, 0)
+        self.assertEqual(self.resolver.read_text(), RESOLVER)
+
+    def prepare_hooks(self, fqdn='node.edge.example'):
+        result = self.render(fqdn)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Redirect only the generated copy. Never execute a hook against the host.
+        for name in (LOCAL_HOOK, NETWORK_HOOK):
+            hook = self.stage / name
+            data = hook.read_text()
+            self.assertIn('/etc/resolv.conf', data)
+            data = data.replace('/etc/resolv.conf', shlex.quote(str(self.resolver)))
+            self.assertNotIn('/etc/', data)
+            hook.write_text(data)
+
+    def run_hook(self, stage='local', fail_write=False, **changes):
+        env = dict(SET_HOSTNAME='node.edge.example', ETH0_DNS='192.0.2.6', ETH0_SEARCH_DOMAIN='',
+                   ETH1_SEARCH_DOMAIN='', ETH0_METHOD='static', ETH1_METHOD='static',
+                   ETH0_IP6_METHOD='', ETH1_IP6_METHOD='')
+        env.update(changes)
+        command = [self.stage / (NETWORK_HOOK if stage == 'network' else LOCAL_HOOK), stage, 'configure']
+        if fail_write:
+            command = ['/bin/bash', '-c', 'ulimit -f 0; trap "" XFSZ; exec "$@"', '--', *command]
+        result = subprocess.run(command, env=env, text=True, capture_output=True)
+        self.assertEqual(list(self.resolver.parent.glob('.familytraffic-resolver.*')), [])
+        return result
+
+    def test_hooks_replace_provider_files_atomically_at_each_stage(self):
+        fqdn = 'web.sub.edge.example'
+        self.prepare_hooks(fqdn)
+        expected = 'nameserver 127.0.0.1\ndomain sub.edge.example\n'
+        for stage in ('local', 'online', 'network'):
+            data = expected if stage == 'network' else 'nameserver 192.0.2.6\n'
+            self.resolver.write_text(data)
+            with self.subTest(stage=stage), self.resolver.open() as old:
+                result = self.run_hook(stage, SET_HOSTNAME=fqdn)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(old.read(), data)
+                self.assertNotEqual(os.fstat(old.fileno()).st_ino, self.resolver.stat().st_ino)
+                self.assertEqual(self.resolver.read_text(), expected)
+                self.assertEqual(stat.S_IMODE(self.resolver.stat().st_mode), 0o644)
+
+    def test_hooks_reject_conflicts_and_clean_up_failed_writes(self):
+        self.prepare_hooks()
+        for changes in (dict(SET_HOSTNAME='other.edge.example'), dict(SET_HOSTNAME=''),
+                        dict(SEARCH_DOMAIN='other.example'), dict(ETH12_SEARCH_DOMAIN='edge.example'),
+                        dict(ETH1_METHOD='dhcp'), dict(ETH0_IP6_METHOD='auto'), dict(fail_write=True)):
+            with self.subTest(changes=changes):
+                result = self.run_hook(**changes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('other.', result.stderr)
+                self.assertEqual(self.resolver.read_text(), RESOLVER)
+        self.resolver.write_text(RESOLVER + 'search other.example\n')
+        self.assertNotEqual(self.run_hook('network').returncode, 0)
+        self.assertEqual(self.resolver.read_text(), RESOLVER + 'search other.example\n')
+
+    def test_hooks_leave_unsafe_files_untouched(self):
+        self.prepare_hooks()
+        self.resolver.chmod(0o666)
+        self.assertNotEqual(self.run_hook().returncode, 0)
+        self.resolver.chmod(0o644)
+        original = self.resolver.with_name('original')
+        original.hardlink_to(self.resolver)
+        self.assertNotEqual(self.run_hook().returncode, 0)
+        self.resolver.unlink()
+        self.resolver.symlink_to(original)
+        self.assertNotEqual(self.run_hook('network').returncode, 0)
+        self.assertTrue(self.resolver.is_symlink())
+        self.assertEqual(original.read_text(), RESOLVER)
 
 
 class OwnerTest(unittest.TestCase):
@@ -110,6 +235,8 @@ class OwnerTest(unittest.TestCase):
             PACKAGE: 'install ok installed 6.10.0-1\n',
             SERVICES: 'active\n' * 6,
             NETWORKING: 'active\n',
+            RESOLVED_PID: '123\n',
+            UNBOUND_PID: '456\n',
             ('ifquery', '--no-mappings', '--list'): 'lo\n',
             ('ifquery', '--no-mappings', '--state'): 'lo=lo\n',
             ('hostname',): 'node\n',
@@ -141,6 +268,7 @@ class OwnerTest(unittest.TestCase):
         # Only replace OS boundaries. Never consult the machine running this test.
         for mock in (patch.object(Path, 'lstat', lambda p: self.lstat(str(p))),
                      patch.object(Path, 'read_text', lambda p, **kw: self.files[str(p)]),
+                     patch.object(Path, 'read_bytes', lambda p: self.files[str(p)].encode()),
                      patch.object(Path, 'iterdir', lambda p: (Path(f) for f in self.files if Path(f).parent == p)),
                      patch.object(subprocess, 'run', self.run_command)):
             mock.start()
@@ -173,6 +301,7 @@ class OwnerTest(unittest.TestCase):
             self.assertIn('resolvectl', message)
             for private in ('private-fixture', 'node.edge.example', '192.0.2.2'):
                 self.assertNotIn(private, message)
+            return message
 
     def test_accepts_both_global_domain_states_and_inactive_ifupdown(self):
         self.assertEqual(dns.owner(False), 'opennebula:node.edge.example')
@@ -182,6 +311,77 @@ class OwnerTest(unittest.TestCase):
         with patch('sys.stdout', new_callable=io.StringIO) as stdout:
             self.assertEqual(dns.main(['owner', '0']), 0)
             self.assertEqual(stdout.getvalue(), 'opennebula:node.edge.example\n')
+
+    def install_managed(self):
+        self.files.update({
+            '/etc/resolv.conf': MANAGED_RESOLVER,
+            '/etc/systemd/resolved.conf.d/99-familytraffic.conf': RESOLVED,
+            '/etc/unbound/familytraffic.conf': managed_dns.render_unbound(
+                supports_discard_timeout=True, local_suffix='edge.example'),
+            '/etc/familytraffic-dns.nft': 'table inet familytraffic_dns {}\n',
+            '/etc/systemd/system/familytraffic-dns-guard.service': '[Unit]\n',
+            '/etc/systemd/system/familytraffic-unbound.service': '[Unit]\n',
+            '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf': '[Unit]\n',
+        })
+        for name in (LOCAL_HOOK, NETWORK_HOOK):
+            self.files['/etc/one-context.d/' + name] = dns.render_hook('node.edge.example')
+        self.directories.update(str(p) for name in self.files for p in Path(name).parents)
+        self.results[CONFIG] += '\n# /etc/systemd/resolved.conf.d/99-familytraffic.conf\n' + RESOLVED
+        self.results[DOMAIN] = 'Global: edge.example ~.' + LINKS
+        self.results[DNS] = 'Global: 127.0.0.2' + LINKS
+        for proto, state in [('udp', 'UNCONN'), ('tcp', 'LISTEN')]:
+            self.results[SOCKETS] += (
+                f'{proto} {state} 0 0 127.0.0.1:53 0.0.0.0:* users:(("systemd-resolve",pid=123,fd=18))\n'
+                f'{proto} {state} 0 0 127.0.0.2:53 0.0.0.0:* users:(("unbound",pid=456,fd=3))    \n')
+
+    def test_requires_saved_marker_and_both_valid_local_cache_variants(self):
+        self.install_managed()
+        self.check_refusal('0')
+        self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
+        self.results[DOMAIN] = 'Global: ~. edge.example' + LINKS
+        self.files['/etc/unbound/familytraffic.conf'] = managed_dns.render_unbound(local_suffix='edge.example')
+        self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
+
+    def test_saved_files_require_verified_contents_and_permissions(self):
+        self.install_managed()
+        for path in ('/etc/one-context.d/' + LOCAL_HOOK, '/etc/one-context.d/' + NETWORK_HOOK,
+                     '/etc/resolv.conf', '/etc/systemd/resolved.conf.d/99-familytraffic.conf',
+                     '/etc/unbound/familytraffic.conf'):
+            with self.subTest(path=path):
+                with patch.dict(self.files):
+                    original = self.files.pop(path)
+                    self.assertIn('Missing managed DNS', self.check_refusal('1'))
+                for data in (original + '\n', original.replace('\n', '\r\n'), original.replace('edge.', 'other.')):
+                    with patch.dict(self.files, {path: data}):
+                        self.check_refusal('1')
+                for change in (dict(st_mode=stat.S_IFREG | 0o700), dict(st_uid=1), dict(st_nlink=2)):
+                    with patch.dict(self.metadata, {path: change}):
+                        self.check_refusal('1')
+
+    def test_saved_settings_reject_extra_domains_servers_or_overrides(self):
+        self.install_managed()
+        for command, output in (
+                (DOMAIN, 'Global: edge.example' + LINKS), (DOMAIN, 'Global: ~. edge.example ~.' + LINKS),
+                (DOMAIN, 'Global: ~. other.example' + LINKS), (DNS, 'Global: 127.0.0.1' + LINKS),
+                (DNS, 'Global: 127.0.0.2 192.0.2.2' + LINKS),
+                (DNS, self.results[DNS].replace('(ens3):', '(ens3): 127.0.0.2')),
+                (CONFIG, self.results[CONFIG] + '\n[Resolve]\nCache=yes\n'),
+                (CONFIG, self.results[CONFIG].replace('LLMNR=no', 'LLMNR=yes'))):
+            with self.subTest(command=command, output=output), patch.dict(self.results, {command: output}):
+                self.check_refusal('1')
+
+    def test_saved_sockets_match_both_services_on_each_transport(self):
+        self.install_managed()
+        sockets = self.results[SOCKETS]
+        for line in sockets.splitlines(keepends=True):
+            name, pid = ('unbound', '456') if 'unbound' in line else ('systemd-resolve', '123')
+            for other in ('', line * 2, line.replace(name, 'other'), line.replace('pid=' + pid, 'pid=999'),
+                          line.replace('127.0.0.', '192.0.2.'), line.replace(line.split()[1], 'ESTAB')):
+                with self.subTest(line=line, other=other), patch.dict(self.results, {SOCKETS: sockets.replace(line, other)}):
+                    self.check_refusal('1')
+        for command in (RESOLVED_PID, UNBOUND_PID):
+            with self.subTest(command=command), patch.dict(self.results, {command: '0\n'}):
+                self.check_refusal('1')
 
     def test_rejects_missing_inputs_and_incomplete_saved_state(self):
         self.check_refusal('1')
@@ -229,7 +429,8 @@ class OwnerTest(unittest.TestCase):
                 ('/etc/netplan/50-one-context.yaml', PLAN.replace('networkd', 'NetworkManager')),
                 ('/etc/netplan/50-one-context.yaml', PLAN + '      dhcp4: true\n'),
                 ('/etc/netplan/50-one-context.yaml', PLAN + '      nameservers: {addresses: [192.0.2.1]}\n'),
-                ('/run/systemd/network/10-netplan-ens3.network', '[Network]\nDNS=192.0.2.1\n'),
+                ('/run/systemd/network/10-netplan-ens3.network',
+                 self.files['/run/systemd/network/10-netplan-ens3.network'] + 'DNS=192.0.2.1\n'),
                 ('/etc/resolv.conf', RESOLVER.replace('192.0.2.2', '192.0.2.1')),
                 ('/etc/resolv.conf', RESOLVER.replace('domain', 'search')),
                 ('/etc/resolv.conf', RESOLVER + 'domain edge.example\n')):
@@ -248,6 +449,7 @@ class OwnerTest(unittest.TestCase):
                 (NM, self.results[NM].replace('[keyfile]', '[unrelated]')),
                 (DEVICES, self.results[DEVICES].replace('ethernet:unmanaged', 'ethernet:connected')),
                 (CONFIG, '[Resolve]\nDNS=192.0.2.2'),
+                (RESOLVED_PID, '888\n'),
                 (SOCKETS, self.results[SOCKETS] + 'udp UNCONN 0 0 0.0.0.0:53 0.0.0.0:* users:(("dnsmasq",pid=5,fd=8))\n'),
                 (DNS, 'Global: 192.0.2.3 192.0.2.2' + LINKS),
                 (DNS, self.results[DNS].replace('(ens4):', '(ens4): 192.0.2.2')),
