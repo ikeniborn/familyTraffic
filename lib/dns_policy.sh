@@ -136,7 +136,7 @@ dns_local_ok() {
     [[ -n $servers ]] && ! grep -Ev '^127\.0\.0\.(1|53)$' <<<"$servers" | grep -q . || return 1
     if systemctl is-active --quiet systemd-resolved; then
         servers=$(resolvectl dns) || return 1
-        if grep -Ev '^[^:]+:[[:space:]]*(127\.0\.0\.1)?[[:space:]]*$' <<<"$servers" | grep -q .; then return 1; fi
+        if grep -Ev '^[^:]+:[[:space:]]*(127\.0\.0\.1[[:space:]]*)*$' <<<"$servers" | grep -q .; then return 1; fi
     fi
 }
 

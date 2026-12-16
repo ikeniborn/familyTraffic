@@ -65,7 +65,7 @@ PY
 )
 
 validate_staged_endpoints() {
-    local root=$1 stage=$2 image=$3
+    local root=$1 stage=$2 image=$3 previous
     cp "$root/docker-compose.yml" "$stage/" || return 1
     if [[ $FT_SERVICE_MODE == vpn ]]; then
         docker run --rm --pull never --network none --entrypoint nginx \
@@ -75,7 +75,8 @@ validate_staged_endpoints() {
             -v "$stage/config/xray_config.json:/tmp/x.json:ro" "$image" run -test -config /tmp/x.json
     else
         security_reset_transaction
-        FT_SECURITY_ROOT=$stage FT_PROXY_AUTH_LOG="$root/logs/xray/auth.log" security_preflight "$image"
+        previous=$(load_service_settings "$root" && proxy_auth_ports false) || return 1
+        FT_SECURITY_ROOT=$stage FT_PROXY_AUTH_LOG="$root/logs/xray/auth.log" security_preflight "$image" "$previous"
     fi
 }
 
@@ -106,13 +107,14 @@ apply_endpoints() {
     if [[ -f $stage/mtg.toml ]]; then install -m 600 "$stage/mtg.toml" "$root/config/mtproxy/mtg.toml" || return 1; fi
     if [[ $FT_SERVICE_MODE == vpn ]]; then
         cat "$stage/config/nginx/nginx.conf" >"$root/config/nginx/nginx.conf" || return 1
-        docker start familytraffic >/dev/null || return 1
+        printf 'services:\n  familytraffic:\n    image: %s\n' "$(cat "$stage/../image")" >"$stage/image.yml" || return 1
+        managed_compose "$root" 0 -f "$stage/image.yml" up -d --force-recreate --pull never --no-build familytraffic || return 1
     else
         security_paths
         export SECURITY_EXISTED=false
         security_apply && security_reconcile_policy && security_inspect || return 1
     fi
-    if [[ -n $FT_VLESS_PUBLIC_PORT ]]; then
+    if [[ -n $FT_VLESS_PUBLIC_PORT ]] && ! LC_ALL=C ufw status | grep -Eq "^$FT_VLESS_PUBLIC_PORT/tcp +ALLOW"; then
         ufw allow "$FT_VLESS_PUBLIC_PORT/tcp" comment 'Nginx VLESS+Reverse Proxy (v5.30)' || return 1
     fi
     verify_selected_listeners || return 1

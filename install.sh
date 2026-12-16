@@ -11,10 +11,6 @@
 #   sudo ./install.sh
 #
 #   Non-Interactive Mode (for automation):
-#     FT_AUTO_CLEANUP=1 sudo ./install.sh          # Auto backup+cleanup old installation
-#     FT_AUTO_CLEANUP=2 sudo ./install.sh          # Auto cleanup without backup
-#     FT_AUTO_CLEANUP=3 sudo ./install.sh          # Auto skip and exit
-#     FT_CONFIRM_CLEANUP=yes sudo ./install.sh     # Auto-confirm cleanup prompts
 #     FT_AUTO_INSTALL_DEPS=yes sudo ./install.sh   # Auto-install missing dependencies
 #
 # Requirements:
@@ -48,7 +44,7 @@ readonly FT_VERSION="5.33.0"
 
 # Container image configuration (v5.33 familyTraffic)
 # GHCR_IMAGE: auto-detected from git remote URL, can be overridden via environment
-GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/$(git config --get remote.origin.url 2>/dev/null | sed 's|.*github.com[:/]\(.*\)\.git|\1|; s|.*github.com[:/]\(.*\)|\1|' | cut -d/ -f1)/familytraffic}"
+GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/$( { git config --get remote.origin.url 2>/dev/null || true; } | sed 's|.*github.com[:/]\(.*\)\.git|\1|; s|.*github.com[:/]\(.*\)|\1|' | cut -d/ -f1)/familytraffic}"
 readonly GHCR_IMAGE
 FT_IMAGE_TAG="${FT_IMAGE_TAG:-latest}"
 readonly FT_IMAGE_TAG
@@ -304,60 +300,11 @@ main() {
     print_step 6 "Detecting previous installations"
     detect_old_installation
 
-    # If old installation found, offer cleanup before proceeding
-    if [[ "$OLD_INSTALL_FOUND" == "true" ]]; then
+    if [[ "$OLD_INSTALL_FOUND" == true ]]; then
         display_detection_summary
-
-        # Check for non-interactive mode via environment variable
-        if [[ -n "${FT_AUTO_CLEANUP:-}" ]]; then
-            cleanup_choice="${FT_AUTO_CLEANUP}"
-            print_message "${COLOR_CYAN}" "Non-interactive mode: Using FT_AUTO_CLEANUP=$cleanup_choice"
-        else
-            echo ""
-            print_message "${COLOR_YELLOW}" "Would you like to:"
-            print_message "${COLOR_CYAN}" "  1) Backup and cleanup old installation (recommended)"
-            print_message "${COLOR_CYAN}" "  2) Cleanup without backup (risky)"
-            print_message "${COLOR_CYAN}" "  3) Skip cleanup and exit"
-            echo ""
-
-            # Read with 60-second timeout, default to option 3 (safe exit)
-            if ! read -t 60 -rp "Enter your choice [1-3] (60s timeout, default=3): " cleanup_choice; then
-                cleanup_choice="3"
-                echo ""
-                print_message "${COLOR_YELLOW}" "Input timeout reached, defaulting to safe exit (option 3)"
-            fi
-
-            # If empty input, default to safe exit
-            [[ -z "$cleanup_choice" ]] && cleanup_choice="3"
-        fi
-
-        case "$cleanup_choice" in
-            1)
-                print_message "${COLOR_BLUE}" "Creating backup..."
-                backup_old_installation || {
-                    print_error "Backup failed"
-                    exit 1
-                }
-                print_message "${COLOR_BLUE}" "Cleaning up old installation..."
-                cleanup_old_installation || {
-                    print_warning "Cleanup completed with warnings"
-                }
-                ;;
-            2)
-                print_message "${COLOR_BLUE}" "Cleaning up without backup..."
-                cleanup_old_installation || {
-                    print_warning "Cleanup completed with warnings"
-                }
-                ;;
-            3)
-                print_message "${COLOR_YELLOW}" "Installation cancelled by user"
-                exit 0
-                ;;
-            *)
-                print_error "Invalid choice. Installation cancelled."
-                exit 1
-                ;;
-        esac
+        print_error "Review the legacy resources in docs/INSTALLER_RECOVERY.md before continuing."
+        trap - EXIT
+        exit 1
     fi
 
     print_success "Old installation check complete"

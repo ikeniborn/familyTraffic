@@ -31,3 +31,27 @@ setup() {
     finish_activation 0
     [ "$(cat "$events")" = commit ]
 }
+@test "tampered recovery metadata cannot select a different image" {
+    BACKUP=$BATS_TEST_TMPDIR/backup
+    OPERATION=reinstall FT_DNS_CANDIDATE=0
+    python3 -c 'from lib.deployment_snapshot import snapshot; from pathlib import Path; import sys; snapshot(Path(sys.argv[1]), [])' "$BACKUP"
+    deployment_snapshot() { python3 -c 'from lib.deployment_snapshot import verify; from pathlib import Path; import sys; verify(Path(sys.argv[1]))' "$2"; }
+    touch "$BACKUP/operation" "$BACKUP/ufw"
+    echo original > "$BACKUP/image"
+    seal_inventory
+    validate_inventory
+    echo replaced > "$BACKUP/image"
+    run validate_inventory
+    [ "$status" -ne 0 ]
+}
+@test "loss of upstream during service startup never selects plaintext rollback" {
+    BACKUP=$BATS_TEST_TMPDIR
+    touch "$BACKUP/dns-started" "$BACKUP/services-started"
+    echo '{"phase":"applying-services"}' >"$BACKUP/state.json"
+    dns_lookup_ok() { return 1; }
+    dns_local_ok() { return 0; }
+    dns_probe() { return 2; }
+    run failed_deployment
+    [ "$status" -eq 2 ]
+    [ "$(cat "$events")" = pending ]
+}

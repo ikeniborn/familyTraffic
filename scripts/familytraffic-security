@@ -206,6 +206,7 @@ security_preflight() {
     [[ "$SECURITY_OLD_IMAGE" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
     SECURITY_NOTLS=$(resolve_proxy_notls "${PROXY_NOTLS_ENABLED-}" "$SECURITY_ROOT/.env") || return 1
     security_select_plaintext "$SECURITY_NOTLS" || return 1
+    if [[ -n ${2:-} ]]; then SECURITY_PREVIOUS_PORTS=$2; fi
     SECURITY_PORTS=$(proxy_auth_ports "$SECURITY_NOTLS") || return 1
     validate_proxy_auth_config "$SECURITY_XRAY" || return 1
     SECURITY_USER_HASH=$(security_user_fingerprint) || return 1

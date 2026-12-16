@@ -9,7 +9,7 @@ classify_deployment() {
     elif [[ -L $root || -L $old || -e $old/data/users.json || -e $old/.env || -d $old/config ]]; then
         echo conflict
     else
-        for item in .env data/users.json config docker-compose.yml; do
+        for item in .env data keys config docker-compose.yml .version; do
             if [[ -e $root/$item || -L $root/$item ]]; then echo existing; return; fi
         done
         echo fresh
@@ -39,6 +39,9 @@ ENDPOINT_KEYS=(FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTT
 preflight_ports() {
     local root=$1 key port sockets line pid owners='' ssh_info=${SSH_CONNECTION-}
     validate_service_settings || return 1
+    if [[ -z $ssh_info ]] && declare -F current_ssh_connection >/dev/null; then
+        ssh_info=$(current_ssh_connection) || return 1
+    fi
     sockets=$(ss -H -ltnp) || return 1
     for key in "${ENDPOINT_KEYS[@]}"; do
         port=${!key-}

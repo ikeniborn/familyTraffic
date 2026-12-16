@@ -44,10 +44,25 @@ retain_pending() {
     phase pending
 }
 
+validate_inventory() {
+    deployment_snapshot verify "$BACKUP" || return 1
+    (cd "$BACKUP" && sha256sum --quiet -c inventory.sha256)
+}
+
+seal_inventory() (
+    cd "$BACKUP" || return 1
+    local -a required=(checksum operation ufw)
+    if [[ $OPERATION != fresh ]]; then required+=(image); fi
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        required+=(resolv-target resolv-content profiles stage/previous.nft)
+    fi
+    sha256sum "${required[@]}" >inventory.sha256 && sync -f .
+)
+
 restore_generation() {
     local running
     echo "Restoring from $BACKUP" >&2
-    deployment_snapshot verify "$BACKUP" || return 1
+    validate_inventory || return 1
     phase restoring || return 1
     if [[ -e $BACKUP/services-started ]]; then
         running=$(docker ps -aq --filter 'name=^/familytraffic$') || return 1
@@ -127,7 +142,8 @@ save_inventory() {
         fi
     done
     if [[ $OPERATION == fresh ]]; then
-        paths+=("$root"/{.version,logs,fake-site,docs,tests} /usr/local/lib/familytraffic/acme-hook)
+        paths+=("$root"/{.version,logs,fake-site,docs,tests} /usr/local/lib/familytraffic/acme-hook
+            /etc/logrotate.d/familytraffic-certbot-renew /etc/fail2ban/jail.d/familytraffic-sshd.local)
     fi
     if [[ -n ${DOMAIN:-} ]]; then
         [[ $DOMAIN =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+$ ]] || return 1
@@ -202,9 +218,22 @@ check_generation() {
     return 0
 }
 
+failed_deployment() {
+    local decision=1
+    trap - EXIT
+    echo "Activation failed at $(jq -r .phase "$BACKUP/state.json"). Backup: $BACKUP" >&2
+    if [[ -e $BACKUP/dns-started && -e $BACKUP/services-started ]]; then
+        if ! dns_lookup_ok example.org && dns_local_ok && ! dns_probe example.org; then
+            decision=2
+        fi
+    fi
+    settle_deployment "$decision"
+}
+
 complete_deployment() {
     local status=0
     check_generation || status=$?
+    if [[ $status == 1 ]]; then echo "Local activation check failed." >&2; fi
     settle_deployment "$status"
 }
 
@@ -224,7 +253,7 @@ resume_deployment() {
     local -a saved
     BACKUP=$(cat "$DEPLOY_ROOT/.reinstall-pending") || return 1
     [[ $BACKUP =~ ^/var/backups/familytraffic/[a-f0-9-]{36}$ ]] || return 1
-    deployment_snapshot verify "$BACKUP" || return 1
+    validate_inventory || return 1
     mapfile -t saved <"$BACKUP/operation" || return 1
     OPERATION=${saved[0]} SAVED_DNS=${saved[1]} FT_DNS_CANDIDATE=${saved[2]}
     state=$(jq -er .phase "$BACKUP/state.json") || return 1
@@ -237,7 +266,17 @@ resume_deployment() {
     lock_deployment || return 1
     export _FT_DEPLOY_LOCK=locked
     [[ $(cat "$DEPLOY_ROOT/.reinstall-pending") == "$BACKUP" ]] || return 1
-    if [[ $choice == restore ]]; then restore_generation; else complete_deployment; fi
+    if [[ $choice == restore ]]; then
+        restore_generation
+        return
+    fi
+    # Failed forwarders can remain in Unbound's infrastructure cache.
+    # Reset that backoff only on an explicit retry with a verified upstream.
+    if [[ $FT_DNS_CANDIDATE == 1 ]] && ! dns_lookup_ok example.org && dns_probe example.org; then
+        systemctl restart familytraffic-unbound || return 1
+        for _ in {1..5}; do dns_lookup_ok example.org && break; sleep 1; done
+    fi
+    complete_deployment
 }
 
 run_deployment() {
@@ -300,14 +339,14 @@ run_deployment() {
         cp /etc/resolv.conf "$BACKUP/resolv-content" || return 1
         dns_prepare "$stage" && dns_guard_preflight "$stage" && dns_profiles "$BACKUP" || return 1
     fi
-    deployment_snapshot unchanged "$BACKUP" || return 1
+    deployment_snapshot unchanged "$BACKUP" && seal_inventory || return 1
     if [[ $choice != fresh ]]; then
         preflight_ports "$DEPLOY_ROOT" || return 1
         [[ $(docker inspect --format '{{.Image}}' familytraffic) == "$image" ]] || return 1
     fi
     mkdir -p "$DEPLOY_ROOT" || return 1
     (umask 077; set -C; echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending") || return 1
-    trap 'settle_deployment 1 || exit $?' EXIT
+    trap 'failed_deployment || exit $?' EXIT
     trap 'exit 1' INT TERM HUP
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
         phase applying-dns && touch "$BACKUP/dns-started" || return 1

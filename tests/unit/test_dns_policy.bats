@@ -40,3 +40,15 @@ setup() {
     grep -q 'device reapply ens3' "$BATS_TEST_TMPDIR/nm"
     ! grep -Eq 'down|disconnect|up ' "$BATS_TEST_TMPDIR/nm"
 }
+@test "resolved accepts duplicate loopback but rejects another upstream" {
+    systemctl() { return 0; }
+    unbound-checkconf() { return 0; }
+    nft() { render_dns_guard; }
+    ss() { echo '127.0.0.1:53'; }
+    awk() { echo 127.0.0.53; }
+    resolvectl() { echo 'Global: 127.0.0.1 127.0.0.1'; }
+    dns_local_ok
+    resolvectl() { echo 'Global: 127.0.0.1 192.0.2.1'; }
+    run dns_local_ok
+    [ "$status" -ne 0 ]
+}
