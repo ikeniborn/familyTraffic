@@ -16,6 +16,11 @@ mkdir -p /root/fixture
 cd /root/fixture
 touch test-only
 if [ ! -e server.crt ]; then
+    if command -v ifquery >/dev/null && ifquery --no-mappings --state ens3 | grep -Fxq ens3=ens3; then
+        sed '/^[[:space:]]*dns-nameservers /d' /etc/network/interfaces > interfaces.orig
+        ip -4 route show default > gateway.orig
+        ip -4 -o addr show dev ens3 | awk '{print $4}' > address.orig
+    fi
     openssl req -x509 -newkey rsa:2048 -nodes -days 14 -keyout ca.key -out ca.crt -subj /CN=isolated-ca 2>/dev/null
     openssl req -new -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj /CN=proxy.example 2>/dev/null
     echo 'subjectAltName=DNS:proxy.example,DNS:example.org,DNS:example.com,DNS:cloudflare-dns.com,DNS:dns.google,DNS:dns.quad9.net' >san
@@ -28,7 +33,7 @@ if [ ! -e server.crt ]; then
 fi
 ip netns add upstream
 ip link add lab0 type veth peer name peer0 netns upstream
-nmcli device set lab0 managed no
+if systemctl is-active --quiet NetworkManager; then nmcli device set lab0 managed no; fi
 ip addr add 192.0.2.1/24 dev lab0
 ip -6 addr add 2001:db8:1::1/64 dev lab0 nodad
 ip link set lab0 up
@@ -168,6 +173,15 @@ CHECK_GUARD = r"""
 cd /root/src
 source lib/dns_policy.sh
 dns_local_ok
+if ! systemctl is-active --quiet NetworkManager; then
+    resolvectl dns ens3 | grep -Eq '\(ens3\): 127\.0\.0\.1$'
+fi
+if [[ -f /root/fixture/interfaces.orig ]]; then
+    ifquery --no-mappings ens3 | grep -Fxq 'dns-nameservers: 127.0.0.1'
+    cmp /root/fixture/interfaces.orig <(sed '/^[[:space:]]*dns-nameservers /d' /etc/network/interfaces)
+    cmp /root/fixture/gateway.orig <(ip -4 route show default)
+    cmp /root/fixture/address.orig <(ip -4 -o addr show dev ens3 | awk '{print $4}')
+fi
 for addr in 192.0.2.2 2001:db8:1::2; do
     dig +tries=1 +time=1 @"$addr" blocked.example >/dev/null && exit 1
     dig +tcp +tries=1 +time=1 @"$addr" blocked.example >/dev/null && exit 1
@@ -306,7 +320,13 @@ systemd-run -q --unit=dot-test ip netns exec upstream python3 /root/src/tests/in
 sleep 2
 """
 RELOAD = r"""
-nmcli device reapply ens3
+if systemctl is-active --quiet NetworkManager; then
+    nmcli device reapply ens3
+elif [[ -f /root/fixture/interfaces.orig ]]; then
+    systemctl restart systemd-resolved
+else
+    networkctl renew ens3
+fi
 ufw reload
 systemctl is-active --quiet familytraffic-dns-guard
 """
@@ -347,6 +367,7 @@ sleep 1
 journalctl -u familytraffic-unbound --no-pager -o cat | sed -nE 's/.* queries, ([0-9]+) answers from cache.*/\1/p' | tail -1
 """)
         evidence["shared_cache_hits"] = int(hits)
+        check("delayed UDP reply", "dig +time=4 +tries=1 +short @127.0.0.1 delayed.example A | grep -Fxq 93.184.216.34")
         check("reload", RELOAD+CHECK_GUARD)
         check("provider and local failures", FAILOVER+CHECK_GUARD)
         check("stale age limit", AGE_BOUNDARY)
@@ -363,8 +384,16 @@ journalctl -u familytraffic-unbound --no-pager -o cat | sed -nE 's/.* queries, (
         time.sleep(6)
         vm.wait()
         check("boot", "systemctl is-active --quiet familytraffic-dns-guard; nft list table inet familytraffic_dns")
+        check("capture after reboot", CAPTURE)
         check("restore peer", SETUP)
-        check("capture after reboot", CAPTURE+CHECK_GUARD)
+        # A static guest can query before the peer exists. Keep capturing during Unbound's retry interval.
+        check("automatic DNS recovery", r"""
+cd /root/src
+source lib/dns_policy.sh
+dns_local_ok
+timeout 30 bash -c 'until getent ahostsv4 "boot-$(date +%s%N).example" | grep -q 93.184.216.34; do sleep 1; done'
+""")
+        check("post-boot guard", CHECK_GUARD)
         evidence["external_port_53_packets"] = packets + int(check("finish capture", STOP))
         evidence["cases"][5] = True
     print(evidence, flush=True)
@@ -413,7 +442,17 @@ def mode_case(mode):
         print(mode, "fresh mode verified", flush=True)
 
 
-def renew_management_lease(vm):
+def refresh_management_dns(vm):
+    if vm.run("test -f /root/fixture/interfaces.orig && echo static", check=False) == "static":
+        vm.run("systemctl restart systemd-resolved")
+        vm.run(CHECK_GUARD)
+        return
+    if vm.run("systemctl is-active NetworkManager", check=False) != "active":
+        vm.run("networkctl renew ens3")
+        time.sleep(3)
+        vm.run("networkctl status --json=short ens3 | jq -e '.DHCPv4Client != null'")
+        vm.run(CHECK_GUARD)
+        return
     # Run inside the guest so the command can complete while the SSH link is down.
     vm.run("systemd-run -q --unit=lab-renew --on-active=1s nmcli connection up netplan-ens3")
     time.sleep(6)

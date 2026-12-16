@@ -35,10 +35,108 @@ dns_profile() {
     nmcli device reapply "$1"
 }
 
+render_networkd_dns() {
+    cat <<'CONF'
+[Network]
+DNS=
+DNS=127.0.0.1
+[DHCPv4]
+UseDNS=no
+[DHCPv6]
+UseDNS=no
+[IPv6AcceptRA]
+UseDNS=no
+CONF
+}
+
+# Check the effective ifupdown settings before changing a single static DNS line.
+dns_ifupdown_edit() {
+    local file=$1 dev=$2 servers=$3 line change current proposed
+    [[ -f $file && ! -L $file ]] || return 1
+    line=$(awk -v dev="$dev" '
+        $1 == "iface" {
+            active = ($2 == dev)
+            if (active && (++count != 1 || $3 != "inet" || $4 != "static" || NF != 4)) exit 1
+            next
+        }
+        $1 ~ /^(auto|allow-|source|mapping)/ {active=0}
+        active && $1 ~ /^dns-nameserver/ {
+            if (number || $1 != "dns-nameservers") exit 1
+            number=NR
+        }
+        END {if (!number) exit 1; print number}
+    ' "$file") || return 1
+    change="${line}s/^([[:space:]]*dns-nameservers)[[:space:]]+.*$/\\1 127.0.0.1/"
+    current=$(ifquery --no-mappings -i "$file" "$dev") || return 1
+    grep -Fxq "dns-nameservers: $servers" <<< "$current" || return 1
+    proposed=$(ifquery --no-mappings -i <(sed -E "$change" "$file") "$dev") || return 1
+    [[ $proposed == "${current/"dns-nameservers: $servers"/"dns-nameservers: 127.0.0.1"}" ]] || return 1
+    printf '%s\n' "$change"
+}
+
+# Verify the owner of each DNS-bearing link, even when both services run.
+dns_link_profiles() {
+    local list line dev servers file dropin info found=0
+    local link='^Link [0-9]+ \(([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\):[[:space:]]+([0-9a-fA-F.: ]+)$'
+    list=$(LC_ALL=C resolvectl dns) || return 1
+    while IFS= read -r line; do
+        [[ $line == Global:* || $line =~ ^Link.*\):[[:space:]]*$ ]] && continue
+        [[ $line =~ $link ]] || { echo 'Unsupported resolver address or interface name' >&2; return 1; }
+        dev=${BASH_REMATCH[1]} servers=${BASH_REMATCH[2]}
+        info=''
+        if systemctl is-active --quiet systemd-networkd; then
+            info=$(networkctl status --json=short "$dev") || return 1
+        fi
+        if systemctl is-active --quiet networking && command -v ifquery >/dev/null &&
+            [[ $(ifquery --no-mappings --state "$dev" 2>/dev/null) == "$dev=$dev" ]]; then
+            file=/etc/network/interfaces
+            if [[ -n $info ]] && ! jq -e --arg dev "$dev" '
+                .Name == $dev and .AdministrativeState == "unmanaged" and .NetworkFile == null
+            ' <<< "$info" >/dev/null; then
+                echo "Conflicting link owners for $dev" >&2
+                return 1
+            fi
+            if [[ ! -x /etc/network/if-up.d/resolved || $(stat -c '%u:%h' "$file") != 0:1 ]] ||
+                ! dns_ifupdown_edit "$file" "$dev" "$servers" >/dev/null; then
+                echo "Review static ifupdown DNS settings for $dev" >&2
+                return 1
+            fi
+            printf '%s|ifupdown|%s|%s\n' "$dev" "$file" "$servers"
+            found=1
+            continue
+        fi
+        file=$(jq -er --arg dev "$dev" --arg saved "${SAVED_DNS:-0}" '
+            select(.Name == $dev and .AdministrativeState == "configured" and (.DNS | length) > 0)
+            | select(all(.DNSSettings[]?, .RouteDomains[]?, .SearchDomains[]?; .ConfigSource != "runtime"))
+            | select(all(.DNS[]; .ConfigSource == "static" or .ConfigSource == "DHCPv4"
+                or .ConfigSource == "DHCPv6" or .ConfigSource == "NDisc"
+                or (.ConfigSource == "runtime" and $saved == "1" and .Address == [127,0,0,1])))
+            | .NetworkFile' <<< "$info") || { echo "Unsupported per-link DNS owner for $dev" >&2; return 1; }
+        [[ $file =~ ^/(etc|run|usr/lib|lib)/systemd/network/[a-zA-Z0-9_.-]+\.network$ ]] || return 1
+        dropin="/etc/systemd/network/${file##*/}.d/99-familytraffic-dns.conf"
+        if [[ -e $dropin || -L $dropin ]]; then
+            if [[ ${SAVED_DNS:-0} != 1 || -L $dropin || ! -f $dropin ]] || ! cmp -s "$dropin" <(render_networkd_dns); then
+                echo "Conflicting networkd DNS configuration for $dev" >&2
+                return 1
+            fi
+        fi
+        printf '%s|networkd|%s|%s\n' "$dev" "$dropin" "$servers"
+        found=1
+    done <<< "$list"
+    [[ $found == 1 ]]
+}
+
 dns_profiles() {
-    local backup=$1 list dev uuid type field value
+    local backup=$1 list dev uuid type field value owner
+    owner=$(cat "$backup/stage/owner") || return 1
+    if [[ $owner == resolved-links ]]; then
+        list=$(dns_link_profiles) || return 1
+        [[ $list == "$(cat "$backup/profiles")" ]] || { echo 'Network DNS changed during staging' >&2; return 1; }
+        return 0
+    fi
+    [[ ! -e $backup/profiles ]] || return 1
     : >"$backup/profiles" || return 1
-    [[ $(cat "$backup/stage/owner") == NetworkManager ]] || return 0
+    [[ $owner == NetworkManager ]] || return 0
     list=$(nmcli -t -f DEVICE,UUID,TYPE connection show --active) || return 1
     while IFS=: read -r dev uuid type; do
         case "$type" in
@@ -57,6 +155,46 @@ dns_profiles() {
     [[ -s $backup/profiles ]]
 }
 
+dns_apply_profiles() {
+    local backup=$1 dev uuid file servers change _
+    while IFS='|' read -r dev uuid file servers _; do
+        if [[ $uuid == ifupdown ]]; then
+            change=$(dns_ifupdown_edit "$file" "$dev" "$servers") || return 1
+            sed -Ei "$change" "$file" || return 1
+            ifquery --no-mappings -i "$file" "$dev" | grep -Fxq 'dns-nameservers: 127.0.0.1' || return 1
+        elif [[ $uuid == networkd ]]; then
+            # Persist DNS for the next boot. A networkctl reload could disrupt SSH.
+            install -D -m 644 <(render_networkd_dns) "$file" || return 1
+        else
+            dns_profile "$dev" "$uuid" yes 127.0.0.1 yes '' || return 1
+            continue
+        fi
+        resolvectl dns "$dev" 127.0.0.1 || return 1
+    done < "$backup/profiles"
+}
+
+dns_restore_profiles() {
+    local backup=$1 dev uuid auto4 v4 auto6 v6 current
+    local -a servers
+    while IFS='|' read -r dev uuid auto4 v4 auto6 v6; do
+        if [[ $uuid == networkd || $uuid == ifupdown ]]; then
+            if [[ $uuid == networkd && $SAVED_DNS == 0 ]]; then resolvectl revert "$dev" || return 1; fi
+            current=$(LC_ALL=C resolvectl dns "$dev") || return 1
+            if [[ ${current#*: } != "$v4" ]]; then
+                # After an interrupted reboot, networkd can still hold the staged profile.
+                read -ra servers <<< "$v4"
+                resolvectl dns "$dev" "${servers[@]}" || return 1
+                current=$(LC_ALL=C resolvectl dns "$dev") || return 1
+                [[ ${current#*: } == "$v4" ]] || return 1
+            fi
+        else
+            dns_profile "$dev" "$uuid" "$auto4" "$v4" "$auto6" "$v6" || return 1
+            [[ $(nmcli -g ipv4.dns --escape no connection show uuid "$uuid") == "$v4" &&
+               $(nmcli -g ipv6.dns --escape no connection show uuid "$uuid") == "$v6" ]] || return 1
+        fi
+    done < "$backup/profiles"
+}
+
 # The transaction snapshots this inventory before staging the resolver.
 # shellcheck disable=SC2034
 DNS_PATHS=(
@@ -68,7 +206,7 @@ DNS_PATHS=(
 )
 
 dns_activate() {
-    local stage=$1 backup=$2 dev uuid _
+    local stage=$1 backup=$2
     install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
     install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
     cat >/etc/systemd/system/familytraffic-dns-guard.service <<'UNIT' || return 1
@@ -112,9 +250,7 @@ UNIT
             >/etc/systemd/resolved.conf.d/99-familytraffic.conf || return 1
         systemctl restart systemd-resolved || return 1
     fi
-    while IFS='|' read -r dev uuid _; do
-        dns_profile "$dev" "$uuid" yes 127.0.0.1 yes '' || return 1
-    done < "$backup/profiles"
+    dns_apply_profiles "$backup" || return 1
     if [[ ! -L /etc/resolv.conf ]] && ! grep -qi 'Generated by NetworkManager' /etc/resolv.conf; then
         printf 'nameserver 127.0.0.1\n' >/etc/resolv.conf.ft-new && chmod 644 /etc/resolv.conf.ft-new &&
             mv -fT /etc/resolv.conf.ft-new /etc/resolv.conf || return 1
@@ -161,17 +297,13 @@ dns_check() {
 
 # The outer transaction restores the snapshotted files before calling this function.
 dns_restore() {
-    local backup=$1 dev uuid auto4 v4 auto6 v6
+    local backup=$1
     systemctl daemon-reload || return 1
     if [[ $SAVED_DNS == 1 ]]; then
         { echo 'delete table inet familytraffic_dns'; cat "$backup/stage/previous.nft"; } | nft -f - || return 1
         systemctl restart familytraffic-unbound || return 1
     fi
-    while IFS='|' read -r dev uuid auto4 v4 auto6 v6; do
-        dns_profile "$dev" "$uuid" "$auto4" "$v4" "$auto6" "$v6" || return 1
-        [[ $(nmcli -g ipv4.dns --escape no connection show uuid "$uuid") == "$v4" &&
-           $(nmcli -g ipv6.dns --escape no connection show uuid "$uuid") == "$v6" ]] || return 1
-    done <"$backup/profiles"
+    dns_restore_profiles "$backup" || return 1
     if systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved || return 1; fi
     [[ $(readlink -f /etc/resolv.conf) == "$(cat "$backup/resolv-target")" ]] || return 1
     cmp -s /etc/resolv.conf "$backup/resolv-content" || return 1
