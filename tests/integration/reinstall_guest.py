@@ -1,5 +1,6 @@
 """Disposable overlays only. Never accept a remote host or mutate the base image."""
 import contextlib
+import json
 import os
 import pathlib
 import socket
@@ -114,8 +115,68 @@ def quote(value):
     return shlex.quote(value)
 
 
+CONTEXT = """ETH0_MAC='52:54:00:12:34:56'
+ETH0_METHOD='static'
+ETH0_IP='10.0.2.15'
+ETH0_MASK='255.255.255.0'
+ETH0_NETWORK='10.0.2.0'
+ETH0_GATEWAY='10.0.2.2'
+ETH1_MAC='52:54:00:12:34:57'
+ETH1_METHOD='static'
+ETH1_IP='10.0.3.15'
+ETH1_MASK='255.255.255.0'
+ETH1_NETWORK='10.0.3.0'
+SET_HOSTNAME='ft-opennebula-guest.edge-provider.example'
+ETH0_DNS='192.0.2.2 192.0.2.3 192.0.2.4'
+ETH0_SEARCH_DOMAIN=''
+ETH1_DNS=''
+ETH1_SEARCH_DOMAIN=''
+"""
+WAIT_CONTEXT = r"""
+timeout 140 bash -ec '
+    for service in one-context-local one-context-online one-context; do
+        until systemctl is-active --quiet "$service"; do sleep 1; done
+    done
+    while test -d /run/one-context/one-context.lock; do sleep 1; done'
+test "$(hostname)" = ft-opennebula-guest
+"""
+
+
+def context_image(work, name, contents):
+    source = pathlib.Path(work) / name
+    source.mkdir()
+    (source / "context.sh").write_text(contents)
+    image = source.with_suffix(".iso")
+    subprocess.run(["genisoimage", "-quiet", "-R", "-J", "-V", "CONTEXT", "-o", image, source], check=True)
+    return image
+
+
+def replace_context(vm):
+    image = context_image(vm.path, "updated", CONTEXT.replace("192.0.2.4", "192.0.2.6"))
+    vm.run('test "$(blkid -s LABEL -o value /dev/sr0)" = CONTEXT; ! findmnt -rn -S /dev/sr0')
+    with socket.socket(socket.AF_UNIX) as sock, sock.makefile("r") as stream:
+        sock.settimeout(15)
+        sock.connect(vm.path + "/qmp.sock")
+        if "QMP" not in json.loads(stream.readline()):
+            raise RuntimeError("Missing QMP greeting")
+
+        def send(command, **arguments):
+            sock.sendall((json.dumps({"execute": command, "arguments": arguments}) + "\r\n").encode())
+            while True:
+                reply = json.loads(stream.readline())
+                if "event" not in reply:
+                    if "return" not in reply:
+                        raise RuntimeError(reply)
+                    return
+
+        send("qmp_capabilities")
+        send("blockdev-open-tray", device="provider", force=True)
+        send("blockdev-change-medium", device="provider", filename=str(image), format="raw")
+    vm.run('udevadm settle; test "$(blkid -p -s LABEL -o value /dev/sr0)" = CONTEXT')
+
+
 @contextlib.contextmanager
-def guest():
+def guest(*, provider=False):
     base = pathlib.Path(os.environ["FT_TEST_BASE"]).resolve()
     if not base.is_file() or base.stat().st_mode & 0o222:
         raise ValueError("Require a read-only prepared qcow2 base")
@@ -126,17 +187,29 @@ def guest():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        args = ["qemu-system-x86_64", "-m", "896", "-smp", "2", "-display", "none",
-                "-serial", f"file:{work}/boot.log", "-drive", f"file={overlay},if=virtio,format=qcow2",
-                "-nic", f"user,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"]
+        args = ["qemu-system-x86_64", "-m", "1500" if provider else "896", "-smp", "2", "-display", "none",
+                "-serial", f"file:{work}/boot.log", "-drive", f"file={overlay},if=virtio,format=qcow2"]
+        nic = f"user,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{port}-:22"
+        if provider:
+            image = context_image(work, "initial", CONTEXT)
+            args += ["-drive", f"file={image},format=raw,if=ide,index=2,media=cdrom,readonly=on,id=provider",
+                     "-qmp", f"unix:{work}/qmp.sock,server=on,wait=off",
+                     "-nic", nic + ",mac=52:54:00:12:34:56",
+                     "-nic", "user,restrict=on,model=virtio-net-pci,mac=52:54:00:12:34:57,net=10.0.3.0/24"]
+        else:
+            args += ["-nic", nic]
         if os.access("/dev/kvm", os.W_OK):
             args += ["-enable-kvm", "-cpu", "host"]
         process = subprocess.Popen(args)
         try:
             vm = Guest(work, port)
+            if provider:
+                vm.ssh[1:1] = ["-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"]
             vm.wait()
+            if provider:
+                vm.run(WAIT_CONTEXT)
             vm.upload()
-            vm.run(SETUP)
+            vm.run(SETUP.replace("DNS:dns.quad9.net", "DNS:dns.quad9.net,IP:93.184.216.34") if provider else SETUP)
             yield vm
         finally:
             process.terminate()
