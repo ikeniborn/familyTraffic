@@ -342,6 +342,27 @@ class OwnerTest(unittest.TestCase):
         self.files['/etc/unbound/familytraffic.conf'] = managed_dns.render_unbound(local_suffix='edge.example')
         self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
 
+    def test_restoring_owner_allows_only_the_retained_boot_guard(self):
+        self.files.update({
+            '/etc/familytraffic-dns.nft': 'table inet familytraffic_dns {}\n',
+            '/etc/systemd/system/familytraffic-dns-guard.service': '[Unit]\n',
+            '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf': '[Unit]\n',
+        })
+        self.directories.update(str(p) for name in self.files for p in Path(name).parents)
+        self.check_refusal('0')
+        with patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            self.assertEqual(dns.main(['owner', 'restoring']), 0)
+            self.assertEqual(stdout.getvalue(), 'opennebula:node.edge.example\n')
+        with patch.dict(self.metadata, {'/etc/familytraffic-dns.nft': {'st_uid': 1}}):
+            self.check_refusal('restoring')
+        for path in ('/etc/one-context.d/' + LOCAL_HOOK, '/etc/one-context.d/' + NETWORK_HOOK,
+                     '/etc/unbound/familytraffic.conf', '/etc/systemd/resolved.conf.d/99-familytraffic.conf',
+                     '/etc/systemd/system/familytraffic-unbound.service'):
+            with patch.dict(self.files, {path: 'foreign'}):
+                self.check_refusal('restoring')
+        with patch.dict(self.results, {DNS: 'Global: 127.0.0.2' + LINKS}):
+            self.check_refusal('restoring')
+
     def test_saved_files_require_verified_contents_and_permissions(self):
         self.install_managed()
         for path in ('/etc/one-context.d/' + LOCAL_HOOK, '/etc/one-context.d/' + NETWORK_HOOK,

@@ -67,14 +67,18 @@ seal_inventory() (
 )
 
 restore_snapshot() {
-    local owner=$1 unit
+    local owner=$1 unit operation=restore
     if [[ $owner == opennebula:* ]]; then dns_opennebula_check_hooks "$BACKUP/stage" || return 1; fi
     if [[ -e $BACKUP/dns-started && $SAVED_DNS == 0 ]]; then
         for unit in familytraffic-unbound familytraffic-dns-guard; do
+            if [[ $owner == opennebula:* && $unit == familytraffic-dns-guard ]]; then
+                operation=restore-guarded
+                continue
+            fi
             if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit" || return 1; fi
         done
     fi
-    deployment_snapshot restore "$BACKUP"
+    deployment_snapshot "$operation" "$BACKUP"
 }
 
 restore_generation() {
@@ -325,6 +329,10 @@ start_generation() {
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
         current=$(dns_owner) || return 1
         dns_match_owner "$stage" "$current" || return 1
+        if [[ $current == opennebula:* ]] && ! dns_restored_resolver "$BACKUP"; then
+            echo 'Resolver backup differs from the current OpenNebula resolver.' >&2
+            return 1
+        fi
     fi
     deployment_snapshot unchanged "$BACKUP" && verify_inventory_seal || return 1
     mkdir -p "$DEPLOY_ROOT" || return 1

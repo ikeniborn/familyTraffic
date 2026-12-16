@@ -237,7 +237,7 @@ dns_opennebula_check_hooks() {
         fi
         if [[ $expected == 0 || ! -f $file || -L $file || ! -O $file || $(stat -c '%a:%h' "$file") != 755:1 ]] ||
             ! cmp -s "$file" "$stage/${file##*/}"; then
-            echo 'OpenNebula DNS conflict. Review the existing provider hooks before restoration.' >&2
+            echo 'OpenNebula DNS conflict. Review the existing provider hooks.' >&2
             return 1
         fi
     done
@@ -246,10 +246,26 @@ dns_opennebula_check_hooks() {
 dns_install_atomic() (
     local mode=$1 source=$2 target=$3 temporary
     temporary=$(mktemp "${target%/*}/.familytraffic-dns.XXXXXX") || return 1
-    trap 'rm -f -- "$temporary"' EXIT
+    trap 'rm -f -- "$temporary" || exit 1' EXIT
     trap 'exit 1' INT TERM HUP
-    install -m "$mode" "$source" "$temporary" && mv -fT "$temporary" "$target"
+    install -m "$mode" "$source" "$temporary" || return 1
+    if [[ ${4:-} == create ]]; then
+        ln -T -- "$temporary" "$target"
+    else
+        mv -fT "$temporary" "$target"
+    fi
 )
+
+dns_opennebula_install_hooks() {
+    local stage=$1 file
+    if [[ $SAVED_DNS == 1 ]]; then
+        dns_opennebula_check_hooks "$stage" 1
+        return
+    fi
+    for file in "${DNS_OPENNEBULA_HOOKS[@]}"; do
+        dns_install_atomic 755 "$stage/${file##*/}" "$file" create || return 1
+    done
+}
 
 render_dns_guard_unit() {
     cat <<'UNIT' || return 1
@@ -274,7 +290,7 @@ UNIT
 }
 
 dns_activate() {
-    local stage=$1 backup=$2 owner file
+    local stage=$1 backup=$2 owner
     owner=$(cat "$stage/owner") || return 1
     install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
     install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
@@ -300,9 +316,7 @@ UNIT
     nft -f "$stage/guard.nft" || return 1
     systemctl start familytraffic-dns-guard || return 1
     if [[ $owner == opennebula:* ]]; then
-        for file in "${DNS_OPENNEBULA_HOOKS[@]}"; do
-            dns_install_atomic 755 "$stage/${file##*/}" "$file" || return 1
-        done
+        dns_opennebula_install_hooks "$stage" || return 1
         install -d /etc/systemd/resolved.conf.d || return 1
         dns_install_atomic 644 "$stage/resolved.conf" /etc/systemd/resolved.conf.d/99-familytraffic.conf || return 1
         systemctl restart familytraffic-unbound || return 1
@@ -396,8 +410,13 @@ dns_restore() {
     if [[ $SAVED_DNS == 1 ]]; then dns_local_ok "$backup" || return 1; return 0; fi
     if systemctl is-active --quiet familytraffic-unbound; then systemctl stop familytraffic-unbound || return 1; fi
     if [[ $owner == opennebula:* ]]; then
-        current=$(dns_opennebula_owner 0) || return 1
+        current=$(dns_opennebula_owner restoring) || return 1
         dns_match_owner "$backup/stage" "$current" || return 1
+        if systemctl is-enabled --quiet familytraffic-dns-guard; then
+            systemctl disable familytraffic-dns-guard || return 1
+        fi
+        deployment_snapshot restore-guard "$backup" || return 1
+        systemctl daemon-reload || return 1
     fi
     echo 'Restoring previous resolver policy. External plaintext DNS may resume.' >&2
     if systemctl is-active --quiet familytraffic-dns-guard; then systemctl stop familytraffic-dns-guard || return 1; fi

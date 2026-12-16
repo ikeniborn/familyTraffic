@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from lib.deployment_snapshot import checkpoint, restore, snapshot, verify
 
 
@@ -19,6 +20,35 @@ class SnapshotTest(unittest.TestCase):
         self.path.write_text("changed")
         restore(self.backup)
         self.assertFalse(self.path.exists())
+
+    def test_guarded_restore_keeps_boot_protection_until_release_and_only_releases_the_guard(self):
+        guard = {str(self.root / f) for f in ('guard.nft', 'guard.service', 'docker.conf')}
+        self.path.write_text("original")
+        snapshot(self.backup, [self.path, *guard])
+        self.path.write_text("new")
+        for path in guard:
+            Path(path).write_text("protection")
+        with patch("lib.deployment_snapshot.DNS_GUARD_FILES", guard):
+            restore(self.backup, "restore-guarded")
+            self.assertEqual(self.path.read_text(), "original")
+            for path in guard:
+                self.assertEqual(Path(path).read_text(), "protection")
+            self.path.write_text("application restarted")
+            restore(self.backup, "restore-guard")
+            self.assertEqual(self.path.read_text(), "application restarted")
+            for path in guard:
+                self.assertFalse(Path(path).exists())
+
+    def test_guarded_restore_requires_all_guard_files_originally_absent(self):
+        self.path.write_text("existing")
+        snapshot(self.backup, [self.path])
+        self.path.write_text("keep")
+        for path in (self.path, self.root / "missing"):
+            with patch("lib.deployment_snapshot.DNS_GUARD_FILES", {str(path)}):
+                for action in ("restore-guarded", "restore-guard"):
+                    with self.assertRaises(ValueError):
+                        restore(self.backup, action)
+                    self.assertEqual(self.path.read_text(), "keep")
 
     def test_links_and_permissions(self):
         self.path.mkdir()

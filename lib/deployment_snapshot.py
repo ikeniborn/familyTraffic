@@ -9,6 +9,13 @@ import tempfile
 from pathlib import Path
 
 
+DNS_GUARD_FILES = (
+    "/etc/familytraffic-dns.nft",
+    "/etc/systemd/system/familytraffic-dns-guard.service",
+    "/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf",
+)
+
+
 def sync_dir(path):
     fd = os.open(path, os.O_DIRECTORY)
     try:
@@ -99,7 +106,7 @@ def snapshot(directory, paths):
     checkpoint(directory, "saved")
 
 
-def verify(directory, live=False):
+def verify(directory, live=False, *, skip_live=()):
     if directory.is_symlink() or directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077:
         raise ValueError("Unsafe backup directory")
     manifest = directory / "manifest.json"
@@ -108,14 +115,22 @@ def verify(directory, live=False):
     records = json.loads(manifest.read_bytes())
     for i, (name, record) in enumerate(records.items()):
         path = checked(Path(name))
-        if inspect(directory / str(i)) != record or (live and inspect(path) != record):
+        if inspect(directory / str(i)) != record or (live and name not in skip_live and inspect(path) != record):
             raise ValueError(f"Snapshot mismatch for {path}")
     return records
 
 
-def restore(directory):
+def restore(directory, operation="restore"):
     records = verify(directory)
+    skip = ()
+    if operation in ("restore-guarded", "restore-guard"):
+        if any(records.get(name) != {"type": "absent"} for name in DNS_GUARD_FILES):
+            raise ValueError("Cannot verify the original absence of the DNS guard")
+        # Application recovery runs between the two passes. Do not replay it on release.
+        skip = DNS_GUARD_FILES if operation == "restore-guarded" else records.keys() - set(DNS_GUARD_FILES)
     for i, (name, record) in enumerate(records.items()):
+        if name in skip:
+            continue
         path = checked(Path(name))
         if inspect(path) == record:
             continue
@@ -130,8 +145,9 @@ def restore(directory):
             else:
                 os.replace(candidate, path)
             sync_dir(path.parent)
-    verify(directory, live=True)
-    checkpoint(directory, "files-restored")
+    verify(directory, live=True, skip_live=skip)
+    if operation != "restore-guarded":
+        checkpoint(directory, "files-restored")
 
 
 if __name__ == "__main__":
@@ -144,8 +160,8 @@ if __name__ == "__main__":
         snapshot(backup, args)
     elif operation == "checkpoint":
         checkpoint(backup, *args)
-    elif operation == "restore":
-        restore(backup)
+    elif operation in ("restore", "restore-guarded", "restore-guard"):
+        restore(backup, operation)
     elif operation in ("verify", "unchanged"):
         verify(backup, operation == "unchanged")
     else:

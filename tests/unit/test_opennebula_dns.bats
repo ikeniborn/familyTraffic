@@ -234,7 +234,14 @@ seal_fixture() {
     prepare_fixture
     dns_prepare "$BACKUP/stage"
     dns_profiles "$BACKUP"
-    touch "$BACKUP/resolv-target" "$BACKUP/resolv-content" "$BACKUP/stage/previous.nft" "$BACKUP/stage/guard.nft"
+    touch "$BACKUP/stage/previous.nft" "$BACKUP/stage/guard.nft"
+    echo /etc/resolv.conf >"$BACKUP/resolv-target"
+    echo original >"$BATS_TEST_TMPDIR/live-resolver"
+    cp "$BATS_TEST_TMPDIR/live-resolver" "$BACKUP/resolv-content"
+    readlink() { echo /etc/resolv.conf; }
+    cmp() {
+        if [[ $2 == /etc/resolv.conf ]]; then command cmp -s "$BATS_TEST_TMPDIR/live-resolver" "$3"; else command cmp "$@"; fi
+    }
     seal_inventory
 }
 
@@ -298,6 +305,49 @@ seal_fixture() {
     [ ! -e "$BACKUP/dns-started" ] && [ ! -e "$BACKUP/applied" ]
 }
 
+@test "a sealed transient resolver copy cannot start a provider operation" {
+    seal_fixture
+    echo transient >"$BACKUP/resolv-content"
+    seal_inventory
+    validate_inventory
+    phase() { return 0; }
+    dns_activate() { touch "$BACKUP/applied"; }
+    run start_generation
+    [ "$status" -eq 1 ]
+    [ ! -e "$DEPLOY_ROOT/.reinstall-pending" ]
+    [ ! -e "$BACKUP/dns-started" ] && [ ! -e "$BACKUP/applied" ]
+}
+
+@test "a new provider hook cannot replace a foreign writer that appears during publication" {
+    seal_fixture
+    install() {
+        command install "$@" || return 1
+        echo foreign >"$BATS_TEST_TMPDIR/loc-11-familytraffic-dns"
+    }
+    SAVED_DNS=0 run dns_opennebula_install_hooks "$BACKUP/stage"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$BATS_TEST_TMPDIR/loc-11-familytraffic-dns")" = foreign ]
+    [ ! -e "$BATS_TEST_TMPDIR/net-16-familytraffic-dns" ]
+    [ -z "$(compgen -G "$BATS_TEST_TMPDIR/.familytraffic-dns.*")" ]
+}
+
+@test "saved activation checks both hooks without replacing either file" {
+    seal_fixture
+    local first=$BATS_TEST_TMPDIR/loc-11-familytraffic-dns second=$BATS_TEST_TMPDIR/net-16-familytraffic-dns before
+    SAVED_DNS=0 dns_opennebula_install_hooks "$BACKUP/stage"
+    before=$(stat -c '%d:%i:%z:%h' "$first" "$second")
+    dns_opennebula_install_hooks "$BACKUP/stage"
+    [ "$(stat -c '%d:%i:%z:%h' "$first" "$second")" = "$before" ]
+    echo foreign >"$second"
+    run dns_opennebula_install_hooks "$BACKUP/stage"
+    [ "$status" -eq 1 ]
+    [ "$(cat "$second")" = foreign ]
+    rm "$second"
+    run dns_opennebula_install_hooks "$BACKUP/stage"
+    [ "$status" -eq 1 ]
+    [ ! -e "$second" ]
+}
+
 @test "restoration refuses replaced or linked provider hooks and allows interrupted writes" {
     prepare_fixture
     dns_prepare "$BACKUP/stage"
@@ -349,14 +399,23 @@ seal_fixture() {
     }
     systemctl() { echo "$*" >>"$BACKUP/calls"; }
     nft() { echo "$*" >>"$BACKUP/calls"; }
+    deployment_snapshot() { echo "$1" >>"$BACKUP/calls"; }
+    touch "$BACKUP/dns-started"
+    restore_snapshot "$token"
+    grep -Fxq 'restore-guarded' "$BACKUP/calls"
+    grep -Fxq 'disable familytraffic-unbound' "$BACKUP/calls"
+    [[ $(cat "$BACKUP/calls") != *'disable familytraffic-dns-guard'* ]]
     dns_opennebula_owner() {
-        [[ $1 == 0 ]] && grep -Fxq 'stop familytraffic-unbound' "$BACKUP/calls" || return 1
+        [[ $1 == restoring ]] && grep -Fxq 'stop familytraffic-unbound' "$BACKUP/calls" || return 1
         echo "$token"
     }
     token=opennebula:node.other.example run dns_restore "$BACKUP"
     [ "$status" -ne 0 ]
-    [[ $(cat "$BACKUP/calls") != *'stop familytraffic-dns-guard'* && $(cat "$BACKUP/calls") != *'delete table'* ]]
+    run grep -E '^(disable|stop) familytraffic-dns-guard|^delete table|^restore-guard$' "$BACKUP/calls"
+    [ "$status" -eq 1 ]
     dns_restore "$BACKUP"
+    grep -Fxq 'disable familytraffic-dns-guard' "$BACKUP/calls"
+    grep -Fxq 'restore-guard' "$BACKUP/calls"
     grep -Fxq 'stop familytraffic-dns-guard' "$BACKUP/calls"
     grep -Fxq 'delete table inet familytraffic_dns' "$BACKUP/calls"
 }

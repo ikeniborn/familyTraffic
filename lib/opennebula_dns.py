@@ -10,17 +10,17 @@ import subprocess
 import sys
 
 if __package__:
+    from .deployment_snapshot import DNS_GUARD_FILES
     from .managed_dns import render_unbound, valid_domain
 else:
+    from deployment_snapshot import DNS_GUARD_FILES
     from managed_dns import render_unbound, valid_domain
 
 
 HOOKS = ('/etc/one-context.d/loc-11-familytraffic-dns', '/etc/one-context.d/net-16-familytraffic-dns')
 DROPIN = '/etc/systemd/resolved.conf.d/99-familytraffic.conf'
 UNBOUND = '/etc/unbound/familytraffic.conf'
-SERVICE_FILES = ('/etc/familytraffic-dns.nft', '/etc/systemd/system/familytraffic-unbound.service',
-                 '/etc/systemd/system/familytraffic-dns-guard.service',
-                 '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf')
+SERVICE_FILES = (*DNS_GUARD_FILES, '/etc/systemd/system/familytraffic-unbound.service')
 NETPLAN = '/etc/netplan/50-one-context.yaml'
 SERVICES = ('one-context-local', 'one-context-online', 'one-context',
             'systemd-networkd', 'systemd-resolved', 'NetworkManager')
@@ -342,11 +342,13 @@ def check_managed(fqdn):
     return files[DROPIN][0].splitlines()
 
 
-def check_initial(servers, domain):
+def check_initial(servers, domain, restoring=False):
     for path in (*HOOKS, DROPIN, UNBOUND, *SERVICE_FILES):
         try:
             trusted(Path(path))
         except FileNotFoundError:
+            continue
+        if restoring and path in DNS_GUARD_FILES:
             continue
         raise Conflict('Existing managed DNS file or hook')
     resolver = [line.split() for line in read('/etc/resolv.conf').splitlines() if line.strip()]
@@ -354,7 +356,7 @@ def check_initial(servers, domain):
             'Resolver file differs from provider assignment')
 
 
-def owner(managed: bool) -> str:
+def owner(managed: bool, *, restoring=False) -> str:
     fqdn, servers = guest()
     domain = suffix(fqdn)
     links = network()
@@ -367,7 +369,7 @@ def owner(managed: bool) -> str:
         servers = ('127.0.0.2',)
         domains = ((domain, '~.'), ('~.', domain))
     else:
-        check_initial(servers, domain)
+        check_initial(servers, domain, restoring)
         domains = ((), (domain,))
     settings = run('systemd-analyze', 'cat-config', 'systemd/resolved.conf')
     require([line.strip() for line in settings.splitlines() if line.strip() and not line.strip().startswith(('#', ';'))]
@@ -383,8 +385,8 @@ def main(args):
         if len(args) == 3 and args[0] == 'render':
             render(args[1], Path(args[2]))
             return 0
-        require(args in (['owner', '0'], ['owner', '1']), 'Expected owner or render')
-        print(owner(args[1] == '1'))
+        require(args in (['owner', '0'], ['owner', '1'], ['owner', 'restoring']), 'Expected owner or render')
+        print(owner(args[1] == '1', restoring=args[1] == 'restoring'))
         return 0
     except (ValueError, OSError, configparser.Error) as error:
         reason = str(error) if isinstance(error, Conflict) else 'Missing or malformed system evidence'
