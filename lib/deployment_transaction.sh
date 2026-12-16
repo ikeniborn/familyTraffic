@@ -119,8 +119,16 @@ confirm_deployment() {
     else
         echo 'Preserve the previous host DNS policy.'
     fi
-    echo 'Local failure triggers rollback. Type YES to continue.'
-    read -rt 90 answer && [[ $answer == YES ]]
+    echo 'Local failure triggers rollback. Type YES in any case to continue, or press Enter to cancel.'
+    while read -rt 90 answer; do
+        case ${answer,,} in
+            yes) return 0 ;;
+            n|no|'') break ;;
+            *) echo 'Type the full word YES to continue, or NO to cancel.' >&2 ;;
+        esac
+    done
+    echo 'Operation cancelled. No changes applied.' >&2
+    return 1
 }
 
 deployment_fingerprint() {

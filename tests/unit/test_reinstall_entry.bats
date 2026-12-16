@@ -29,6 +29,13 @@ setup() {
         [[ "$output" == *"${pair#*:}"* ]]
     done
 }
+@test "an invalid menu entry retries in the same deployment state" {
+    for pair in 'existing:reinstall' 'interrupted:retry'; do
+        run script -qec "bash -c 'source lib/reinstall.sh; choose_operation ${pair%:*}'" /dev/null <<< $'oops\n2'
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"${pair#*:}"* ]]
+    done
+}
 @test "invalid DNS marker is refused without modifying settings" {
     echo 'FT_MANAGED_DNS=yes' > "$root/.env"
     run python3 lib/service_settings.py "$root"
