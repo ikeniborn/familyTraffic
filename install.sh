@@ -11,10 +11,6 @@
 #   sudo ./install.sh
 #
 #   Non-Interactive Mode (for automation):
-#     FT_AUTO_CLEANUP=1 sudo ./install.sh          # Auto backup+cleanup old installation
-#     FT_AUTO_CLEANUP=2 sudo ./install.sh          # Auto cleanup without backup
-#     FT_AUTO_CLEANUP=3 sudo ./install.sh          # Auto skip and exit
-#     FT_CONFIRM_CLEANUP=yes sudo ./install.sh     # Auto-confirm cleanup prompts
 #     FT_AUTO_INSTALL_DEPS=yes sudo ./install.sh   # Auto-install missing dependencies
 #
 # Requirements:
@@ -48,7 +44,7 @@ readonly FT_VERSION="5.33.0"
 
 # Container image configuration (v5.33 familyTraffic)
 # GHCR_IMAGE: auto-detected from git remote URL, can be overridden via environment
-GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/$(git config --get remote.origin.url 2>/dev/null | sed 's|.*github.com[:/]\(.*\)\.git|\1|; s|.*github.com[:/]\(.*\)|\1|' | cut -d/ -f1)/familytraffic}"
+GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/$( { git config --get remote.origin.url 2>/dev/null || true; } | sed 's|.*github.com[:/]\(.*\)\.git|\1|; s|.*github.com[:/]\(.*\)|\1|' | cut -d/ -f1)/familytraffic}"
 readonly GHCR_IMAGE
 FT_IMAGE_TAG="${FT_IMAGE_TAG:-latest}"
 readonly FT_IMAGE_TAG
@@ -236,28 +232,29 @@ source_libraries() {
 #   10. Display sudoers configuration instructions
 ################################################################################
 check_fresh_installation() {
-    if [[ -e /opt/familytraffic/data/users.json || -e /opt/familytraffic/.env || -e /opt/vless/data/users.json ]]; then
-        print_error 'Existing deployment detected. Use the installed management tools and recovery guide.'
-        return 1
-    fi
+    local state choice
+    source "$SCRIPT_DIR/lib/reinstall.sh"
+    state=$(classify_deployment /opt/familytraffic /opt/vless) || return 1
+    [[ $state != fresh ]] || return 0
+    trap - EXIT
+    choice=$(choose_operation "$state") || exit 1
+    [[ $choice != exit ]] || exit 0
+    source_libraries
+    source "$SCRIPT_DIR/lib/deployment_transaction.sh"
+    run_deployment "$choice" /opt/familytraffic
+    exit $?
 }
 
 main() {
     # Display welcome banner
     print_banner
 
+    unset FT_DNS_CANDIDATE FT_MANAGED_DNS BACKUP
     # Step 1: Root privilege check (before sourcing modules)
     print_step 1 "Checking root privileges"
     check_root
     print_success "Running with root privileges"
-    check_fresh_installation || exit 1
-
-    # Run migration (upgrade path: /opt/familytraffic → /opt/familytraffic)
-    if [[ -d /opt/familytraffic ]] && [[ ! -L /opt/familytraffic ]]; then
-        print_message "${COLOR_YELLOW}" "\nDetected legacy /opt/familytraffic installation, running migration..."
-        source "${SCRIPT_DIR}/lib/migrate_rename.sh"
-        migrate_rename
-    fi
+    check_fresh_installation
 
     # Source all library modules
     print_message "${COLOR_BLUE}" "\nLoading installation modules..."
@@ -278,6 +275,11 @@ main() {
 
     # Select and validate the public services before dependency installation or cleanup.
     select_service_mode || exit 1
+    if [[ ${FT_SERVICE_MODE:-vpn} != vpn ]]; then
+        export FT_DNS_CANDIDATE=1
+        echo 'Proxy setup enables host-wide encrypted DNS and blocks non-loopback port 53.'
+        echo 'Docker startup requires the DNS guard. Failed local activation may restore plaintext DNS.'
+    fi
     check_selected_ports || exit 1
 
     # Step 4: Check dependencies
@@ -298,60 +300,11 @@ main() {
     print_step 6 "Detecting previous installations"
     detect_old_installation
 
-    # If old installation found, offer cleanup before proceeding
-    if [[ "$OLD_INSTALL_FOUND" == "true" ]]; then
+    if [[ "$OLD_INSTALL_FOUND" == true ]]; then
         display_detection_summary
-
-        # Check for non-interactive mode via environment variable
-        if [[ -n "${FT_AUTO_CLEANUP:-}" ]]; then
-            cleanup_choice="${FT_AUTO_CLEANUP}"
-            print_message "${COLOR_CYAN}" "Non-interactive mode: Using FT_AUTO_CLEANUP=$cleanup_choice"
-        else
-            echo ""
-            print_message "${COLOR_YELLOW}" "Would you like to:"
-            print_message "${COLOR_CYAN}" "  1) Backup and cleanup old installation (recommended)"
-            print_message "${COLOR_CYAN}" "  2) Cleanup without backup (risky)"
-            print_message "${COLOR_CYAN}" "  3) Skip cleanup and exit"
-            echo ""
-
-            # Read with 60-second timeout, default to option 3 (safe exit)
-            if ! read -t 60 -rp "Enter your choice [1-3] (60s timeout, default=3): " cleanup_choice; then
-                cleanup_choice="3"
-                echo ""
-                print_message "${COLOR_YELLOW}" "Input timeout reached, defaulting to safe exit (option 3)"
-            fi
-
-            # If empty input, default to safe exit
-            [[ -z "$cleanup_choice" ]] && cleanup_choice="3"
-        fi
-
-        case "$cleanup_choice" in
-            1)
-                print_message "${COLOR_BLUE}" "Creating backup..."
-                backup_old_installation || {
-                    print_error "Backup failed"
-                    exit 1
-                }
-                print_message "${COLOR_BLUE}" "Cleaning up old installation..."
-                cleanup_old_installation || {
-                    print_warning "Cleanup completed with warnings"
-                }
-                ;;
-            2)
-                print_message "${COLOR_BLUE}" "Cleaning up without backup..."
-                cleanup_old_installation || {
-                    print_warning "Cleanup completed with warnings"
-                }
-                ;;
-            3)
-                print_message "${COLOR_YELLOW}" "Installation cancelled by user"
-                exit 0
-                ;;
-            *)
-                print_error "Invalid choice. Installation cancelled."
-                exit 1
-                ;;
-        esac
+        print_error "Review the legacy resources in docs/INSTALLER_RECOVERY.md before continuing."
+        trap - EXIT
+        exit 1
     fi
 
     print_success "Old installation check complete"
@@ -360,6 +313,11 @@ main() {
     print_step 7 "Collecting installation parameters"
     collect_parameters
     print_success "Parameters collected"
+
+    if [[ -n ${FT_SERVICE_MODE:-} ]]; then
+        source "$SCRIPT_DIR/lib/deployment_transaction.sh"
+        run_deployment fresh "$INSTALL_ROOT"
+    fi
 
     # Establish management access before enabling host protection.
     if ! configure_install_firewall "${SSH_ALLOW_FROM:-}"; then
@@ -469,9 +427,14 @@ LOGROTATE_EOF
     orchestrate_installation
     print_success "Installation orchestration complete"
 
+    if [[ -n ${BACKUP:-} ]]; then
+        phase verifying
+        complete_deployment
+    fi
+
     # Step 9: Verify installation
     print_step 9 "Verifying installation"
-    verify_installation
+    if [[ -z ${BACKUP:-} ]]; then verify_installation; fi
     print_success "Installation verified"
 
     # Step 9.5: Save version file

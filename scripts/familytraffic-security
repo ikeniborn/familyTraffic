@@ -206,6 +206,7 @@ security_preflight() {
     [[ "$SECURITY_OLD_IMAGE" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
     SECURITY_NOTLS=$(resolve_proxy_notls "${PROXY_NOTLS_ENABLED-}" "$SECURITY_ROOT/.env") || return 1
     security_select_plaintext "$SECURITY_NOTLS" || return 1
+    if [[ -n ${2:-} ]]; then SECURITY_PREVIOUS_PORTS=$2; fi
     SECURITY_PORTS=$(proxy_auth_ports "$SECURITY_NOTLS") || return 1
     validate_proxy_auth_config "$SECURITY_XRAY" || return 1
     SECURITY_USER_HASH=$(security_user_fingerprint) || return 1
@@ -273,6 +274,11 @@ security_backup() {
 }
 
 security_compose() {
+    if [[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} == 1 ]]; then
+        source "$SECURITY_LIB/managed_compose.sh"
+        managed_compose "$SECURITY_ROOT" 1 "$@"
+        return
+    fi
     (cd "$SECURITY_ROOT" && docker compose -f docker-compose.yml -f "$SECURITY_OVERRIDE" "$@")
 }
 
@@ -327,7 +333,7 @@ PY
 }
 
 security_compose_with_old() {
-    if [[ -f "$SECURITY_OVERRIDE" ]]; then security_compose "$@"
+    if [[ -f "$SECURITY_OVERRIDE" || ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} == 1 ]]; then security_compose "$@"
     else (cd "$SECURITY_ROOT" && docker compose -f docker-compose.yml "$@"); fi
 }
 
@@ -487,6 +493,7 @@ security_rollback() {
     printf 'services:\n  familytraffic:\n    image: %s\n' "$SECURITY_OLD_IMAGE" > "$SECURITY_WORK/rollback.yml" || failed=true
     if [[ "${SECURITY_EXISTED:-true}" == true ]]; then
         local -a previous_compose=(-f docker-compose.yml)
+        if grep -qx FT_MANAGED_DNS=1 "$SECURITY_ROOT/.env"; then previous_compose+=(-f docker-compose.dns.yml); fi
         if [[ -f $SECURITY_OVERRIDE ]]; then previous_compose+=(-f "$SECURITY_OVERRIDE"); fi
         (cd "$SECURITY_ROOT" && docker compose "${previous_compose[@]}" -f "$SECURITY_WORK/rollback.yml" up -d --no-build --pull never familytraffic) || failed=true
     else

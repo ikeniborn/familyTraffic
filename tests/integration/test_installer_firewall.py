@@ -23,6 +23,16 @@ class InstallerFirewallTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def test_dns_guard_preserves_management_during_reload(self):
+        self.node("""
+source /repo/lib/dns_policy.sh
+configure_install_firewall ''
+render_dns_guard | nft -f -
+ufw reload
+iptables -S ufw-user-input | grep -q -- '--dport 22 -j ACCEPT'
+nft list table inet familytraffic_dns | grep -q 'udp dport 53 drop'
+""")
+
     def test_management_allow_precedes_existing_deny(self):
         output = self.node("""
 ufw deny 22/tcp
