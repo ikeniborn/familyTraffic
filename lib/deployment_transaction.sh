@@ -46,6 +46,10 @@ retain_pending() {
 
 validate_inventory() {
     deployment_snapshot verify "$BACKUP" || return 1
+    verify_inventory_seal
+}
+
+verify_inventory_seal() {
     (cd "$BACKUP" && sha256sum --quiet -c inventory.sha256)
 }
 
@@ -54,13 +58,31 @@ seal_inventory() (
     local -a required=(checksum operation ufw)
     if [[ $OPERATION != fresh ]]; then required+=(image); fi
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
-        required+=(resolv-target resolv-content profiles stage/previous.nft)
+        required+=(resolv-target resolv-content profiles stage/previous.nft stage/owner)
+        if grep -q '^opennebula:' stage/owner; then
+            required+=(stage/{guard.nft,unbound.conf,resolved.conf,resolv.conf} stage/{loc-11,net-16}-familytraffic-dns)
+        fi
     fi
     sha256sum "${required[@]}" >inventory.sha256 && sync -f .
 )
 
+restore_snapshot() {
+    local owner=$1 unit operation=restore
+    if [[ $owner == opennebula:* ]]; then dns_opennebula_check_hooks "$BACKUP/stage" || return 1; fi
+    if [[ -e $BACKUP/dns-started && $SAVED_DNS == 0 ]]; then
+        for unit in familytraffic-unbound familytraffic-dns-guard; do
+            if [[ $owner == opennebula:* && $unit == familytraffic-dns-guard ]]; then
+                operation=restore-guarded
+                continue
+            fi
+            if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit" || return 1; fi
+        done
+    fi
+    deployment_snapshot "$operation" "$BACKUP"
+}
+
 restore_generation() {
-    local running
+    local running owner=''
     echo "Restoring from $BACKUP" >&2
     validate_inventory || return 1
     phase restoring || return 1
@@ -72,13 +94,12 @@ restore_generation() {
             if [[ $OPERATION == fresh ]]; then docker rm "$running" >/dev/null || return 1; fi
         fi
     fi
-    if [[ -e $BACKUP/dns-started && $SAVED_DNS == 0 ]]; then
-        local unit
-        for unit in familytraffic-unbound familytraffic-dns-guard; do
-            if systemctl is-enabled --quiet "$unit"; then systemctl disable "$unit" || return 1; fi
-        done
+    if [[ -e $BACKUP/dns-started && -f $BACKUP/stage/owner ]]; then
+        owner=$(cat "$BACKUP/stage/owner") || return 1
     fi
-    deployment_snapshot restore "$BACKUP" || return 1
+    if [[ -e $BACKUP/dns-started || -e $BACKUP/services-started ]]; then
+        dns_with_context_lock "$owner" restore_snapshot "$owner" || return 1
+    fi
     if [[ -e $BACKUP/services-started ]]; then
         if grep -q '^Status: active' "$BACKUP/ufw"; then
             ufw --force enable && ufw reload || return 1
@@ -95,7 +116,9 @@ restore_generation() {
             verify_health || return 1
         fi
     fi
-    if [[ -e $BACKUP/dns-started ]]; then dns_restore "$BACKUP" || return 1; fi
+    if [[ -e $BACKUP/dns-started ]]; then
+        dns_with_context_lock "$owner" dns_restore "$BACKUP" || return 1
+    fi
     phase restored || return 1
     rm -f "$DEPLOY_ROOT/.reinstall-pending" || return 1
     echo 'Previous deployment restored.' >&2
@@ -161,7 +184,9 @@ save_inventory() {
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
         paths+=("${DNS_PATHS[@]}")
         owner=$(dns_owner) || return 1
-        if [[ $owner == resolved-links ]]; then
+        if [[ $owner == opennebula:* ]]; then
+            paths+=("${DNS_OPENNEBULA_HOOKS[@]}")
+        elif [[ $owner == resolved-links ]]; then
             links=$(dns_link_profiles) || return 1
             # A single network file can cover several interfaces.
             while IFS='|' read -r _ _ file _; do overrides["$file"]=1; done <<< "$links"
@@ -173,7 +198,8 @@ save_inventory() {
     LC_ALL=C ufw status numbered >"$BACKUP/ufw" || return 1
     if systemctl is-active --quiet fail2ban; then touch "$BACKUP/jail-active" || return 1; fi
     printf '%s\n' "$OPERATION" "$SAVED_DNS" "$FT_DNS_CANDIDATE" >"$BACKUP/operation" || return 1
-    mkdir "$BACKUP/stage"
+    mkdir -m 700 "$BACKUP/stage" || return 1
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then printf '%s\n' "$owner" >"$BACKUP/stage/owner" || return 1; fi
 }
 
 verify_health() {
@@ -298,8 +324,27 @@ resume_deployment() {
     complete_deployment
 }
 
+start_generation() {
+    local stage=$BACKUP/stage current
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        current=$(dns_owner) || return 1
+        dns_match_owner "$stage" "$current" || return 1
+        if [[ $current == opennebula:* ]] && ! dns_restored_resolver "$BACKUP"; then
+            echo 'Resolver backup differs from the current OpenNebula resolver.' >&2
+            return 1
+        fi
+    fi
+    deployment_snapshot unchanged "$BACKUP" && verify_inventory_seal || return 1
+    mkdir -p "$DEPLOY_ROOT" || return 1
+    (umask 077; set -C; echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending") || return 1
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        phase applying-dns && touch "$BACKUP/dns-started" || return 1
+        dns_activate "$stage" "$BACKUP" || return 1
+    fi
+}
+
 run_deployment() {
-    local choice=$1 key inspected='' stage image
+    local choice=$1 key inspected='' stage image owner=''
     DEPLOY_ROOT=$2
     OPERATION=$choice
     SAVED_DNS=0
@@ -357,19 +402,18 @@ run_deployment() {
         readlink -f /etc/resolv.conf >"$BACKUP/resolv-target" || return 1
         cp /etc/resolv.conf "$BACKUP/resolv-content" || return 1
         dns_prepare "$stage" && dns_guard_preflight "$stage" && dns_profiles "$BACKUP" || return 1
+        owner=$(cat "$stage/owner") || return 1
     fi
-    deployment_snapshot unchanged "$BACKUP" && seal_inventory || return 1
+    seal_inventory || return 1
     if [[ $choice != fresh ]]; then
         preflight_ports "$DEPLOY_ROOT" || return 1
         [[ $(docker inspect --format '{{.Image}}' familytraffic) == "$image" ]] || return 1
     fi
-    mkdir -p "$DEPLOY_ROOT" || return 1
-    (umask 077; set -C; echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending") || return 1
-    trap 'failed_deployment || exit $?' EXIT
+    trap 'if [[ -f $DEPLOY_ROOT/.reinstall-pending && $(<"$DEPLOY_ROOT/.reinstall-pending") == "$BACKUP" ]]; then failed_deployment || exit $?; fi' EXIT
     trap 'exit 1' INT TERM HUP
+    dns_with_context_lock "$owner" start_generation || return 1
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
-        phase applying-dns && touch "$BACKUP/dns-started" || return 1
-        dns_activate "$stage" "$BACKUP" || return 1
+        dns_local_ok || return 1
         export FT_MANAGED_DNS=1
         if [[ $choice != fresh ]]; then write_dns_override "$DEPLOY_ROOT" || return 1; fi
     fi

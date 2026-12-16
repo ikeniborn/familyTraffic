@@ -2,17 +2,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/managed_dns.sh"
 
 render_dns_guard() {
-    cat <<'NFT'
-add table inet familytraffic_dns
-delete table inet familytraffic_dns
-table inet familytraffic_dns {
-  chain output {
-    type filter hook output priority -10; policy accept;
-    oifname != "lo" udp dport 53 drop
-    oifname != "lo" tcp dport 53 drop
-  }
-}
-NFT
+    python3 -B "$DNS_LIB/managed_dns.py" service guard
 }
 
 dns_guard_preflight() {
@@ -204,45 +194,111 @@ DNS_PATHS=(
     /etc/systemd/system/docker.service.d/99-familytraffic-dns.conf
     /etc/systemd/resolved.conf.d/99-familytraffic.conf
 )
+DNS_OPENNEBULA_HOOKS=(/etc/one-context.d/{loc-11,net-16}-familytraffic-dns)
+
+dns_opennebula_lock() (
+    local lock=$1
+    shift
+    [[ -d ${lock%/*} && ! -L ${lock%/*} && -O ${lock%/*} && $(stat -c %a "${lock%/*}") == 7[0145][0145] ]] || return 1
+    mkdir -- "$lock" || { echo 'OpenNebula context is busy' >&2; return 1; }
+    trap 'rmdir -- "$lock" || exit 1' EXIT
+    trap 'exit 1' INT TERM HUP
+    "$@"
+)
+
+dns_with_context_lock() {
+    local owner=$1
+    shift
+    if [[ $owner == opennebula:* ]]; then
+        dns_opennebula_lock /run/one-context/one-context.lock "$@"
+    else
+        "$@"
+    fi
+}
+
+# A partial activation can leave either hook absent. Never replace another writer.
+dns_opennebula_check_hooks() {
+    local stage=$1 expected=${2:-} file
+    for file in "${DNS_OPENNEBULA_HOOKS[@]}"; do
+        [[ -d ${file%/*} && ! -L ${file%/*} && -O ${file%/*} && $(stat -c %a "${file%/*}") == 7[0145][0145] ]] || return 1
+        if [[ ! -e $file && ! -L $file ]]; then
+            [[ $expected != 1 ]] || { echo 'Missing restored OpenNebula DNS hook' >&2; return 1; }
+            continue
+        fi
+        if [[ $expected == 0 || ! -f $file || -L $file || ! -O $file || $(stat -c '%a:%h' "$file") != 755:1 ]] ||
+            ! cmp -s "$file" "$stage/${file##*/}"; then
+            echo 'OpenNebula DNS conflict. Review the existing provider hooks.' >&2
+            return 1
+        fi
+    done
+}
+
+dns_install_atomic() (
+    local mode=$1 source=$2 target=$3 temporary
+    temporary=$(mktemp "${target%/*}/.familytraffic-dns.XXXXXX") || return 1
+    trap 'rm -f -- "$temporary" || exit 1' EXIT
+    trap 'exit 1' INT TERM HUP
+    install -m "$mode" "$source" "$temporary" || return 1
+    if [[ ${4:-} == create ]]; then
+        # GNU mv can return success when an existing hook prevents the rename.
+        mv -nT -- "$temporary" "$target" || return 1
+        [[ ! -e $temporary && ! -L $temporary ]] || {
+            echo 'OpenNebula DNS conflict. A provider hook appeared during installation.' >&2
+            return 1
+        }
+    else
+        mv -fT "$temporary" "$target"
+    fi
+)
+
+dns_opennebula_install_hooks() {
+    local stage=$1 file
+    if [[ $SAVED_DNS == 1 ]]; then
+        dns_opennebula_check_hooks "$stage" 1
+        return
+    fi
+    for file in "${DNS_OPENNEBULA_HOOKS[@]}"; do
+        dns_install_atomic 755 "$stage/${file##*/}" "$file" create || return 1
+    done
+}
+
+render_dns_guard_unit() {
+    python3 -B "$DNS_LIB/managed_dns.py" service guard-unit "${1%%:*}"
+}
 
 dns_activate() {
-    local stage=$1 backup=$2
-    install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
-    install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
-    cat >/etc/systemd/system/familytraffic-dns-guard.service <<'UNIT' || return 1
-[Unit]
-DefaultDependencies=no
-After=local-fs.target
-Before=network-pre.target shutdown.target
-Wants=network-pre.target
-Conflicts=shutdown.target
-[Service]
-Type=oneshot
-ExecStart=/usr/sbin/nft -f /etc/familytraffic-dns.nft
-RemainAfterExit=yes
-[Install]
-WantedBy=sysinit.target
-UNIT
-    cat >/etc/systemd/system/familytraffic-unbound.service <<'UNIT' || return 1
-[Unit]
-Requires=familytraffic-dns-guard.service
-After=familytraffic-dns-guard.service network.target
-Before=docker.service
-[Service]
-ExecStart=/usr/sbin/unbound -d -c /etc/unbound/familytraffic.conf
-Restart=on-failure
-RestartSec=2
-[Install]
-WantedBy=multi-user.target
-UNIT
-    install -d /etc/systemd/system/docker.service.d || return 1
-    printf '[Unit]\nRequires=familytraffic-dns-guard.service\nAfter=familytraffic-dns-guard.service familytraffic-unbound.service\n' \
-        >/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf || return 1
+    local stage=$1 backup=$2 owner
+    owner=$(cat "$stage/owner") || return 1
+    if [[ $owner == opennebula:* && ${SAVED_DNS:-0} == 1 ]]; then
+        # Discovery verified the boot files. Only Unbound's discard-timeout support can change.
+        if ! cmp -s "$stage/unbound.conf" /etc/unbound/familytraffic.conf; then
+            dns_install_atomic 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
+        fi
+    else
+        install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
+        install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
+        render_dns_guard_unit "$owner" >/etc/systemd/system/familytraffic-dns-guard.service || return 1
+        python3 -B "$DNS_LIB/managed_dns.py" service unbound-unit >/etc/systemd/system/familytraffic-unbound.service || return 1
+        install -d /etc/systemd/system/docker.service.d || return 1
+        python3 -B "$DNS_LIB/managed_dns.py" service docker-dropin >/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf || return 1
+        if [[ $owner == opennebula:* ]]; then
+            chmod 644 /etc/systemd/system/{familytraffic-dns-guard.service,familytraffic-unbound.service,docker.service.d/99-familytraffic-dns.conf} || return 1
+        fi
+    fi
     systemctl daemon-reload || return 1
     systemctl enable familytraffic-dns-guard familytraffic-unbound || return 1
     # Replacing the table must not stop units that require the guard.
     nft -f "$stage/guard.nft" || return 1
     systemctl start familytraffic-dns-guard || return 1
+    if [[ $owner == opennebula:* ]]; then
+        dns_opennebula_install_hooks "$stage" || return 1
+        install -d /etc/systemd/resolved.conf.d || return 1
+        dns_install_atomic 644 "$stage/resolved.conf" /etc/systemd/resolved.conf.d/99-familytraffic.conf || return 1
+        systemctl restart familytraffic-unbound || return 1
+        systemctl restart systemd-resolved || return 1
+        dns_install_atomic 644 "$stage/resolv.conf" /etc/resolv.conf
+        return
+    fi
     systemctl restart familytraffic-unbound || return 1
     if systemctl is-active --quiet systemd-resolved; then
         install -d /etc/systemd/resolved.conf.d || return 1
@@ -255,17 +311,24 @@ UNIT
         printf 'nameserver 127.0.0.1\n' >/etc/resolv.conf.ft-new && chmod 644 /etc/resolv.conf.ft-new &&
             mv -fT /etc/resolv.conf.ft-new /etc/resolv.conf || return 1
     fi
-    dns_local_ok
 }
 
 dns_local_ok() {
-    local table servers proto
+    local table servers proto current backup=${1:-${BACKUP:-}}
     unbound-checkconf /etc/unbound/familytraffic.conf >/dev/null || return 1
     systemctl is-active --quiet familytraffic-unbound || return 1
     table=$(nft list table inet familytraffic_dns) || return 1
     [[ $table == *"hook output"* ]] || return 1
     for proto in tcp udp; do
         [[ $table == *"oifname != \"lo\" $proto dport 53 drop"* ]] || return 1
+    done
+    if [[ -n $backup && -f $backup/stage/owner ]] && grep -q '^opennebula:' "$backup/stage/owner" || dns_opennebula_present; then
+        systemctl is-active --quiet familytraffic-dns-guard || return 1
+        current=$(dns_opennebula_owner 1) || return 1
+        if [[ -n $backup ]]; then dns_match_owner "$backup/stage" "$current" || return 1; fi
+        return 0
+    fi
+    for proto in tcp udp; do
         ss -H -ln -A "$proto" 'sport = :53' | grep -q '127.0.0.1:53' || return 1
     done
     servers=$(awk '$1=="nameserver"{print $2}' /etc/resolv.conf)
@@ -295,21 +358,46 @@ dns_check() {
     fi
 }
 
+dns_restored_resolver() {
+    [[ $(readlink -f /etc/resolv.conf) == "$(cat "$1/resolv-target")" ]] || return 1
+    cmp -s /etc/resolv.conf "$1/resolv-content"
+}
+
 # The outer transaction restores the snapshotted files before calling this function.
 dns_restore() {
-    local backup=$1
+    local backup=$1 owner='' current
+    if [[ -f $backup/stage/owner ]]; then owner=$(cat "$backup/stage/owner") || return 1; fi
+    if [[ $owner == opennebula:* ]]; then
+        # The guest agent could have run during application recovery.
+        dns_opennebula_check_hooks "$backup/stage" "$SAVED_DNS" || return 1
+        dns_restored_resolver "$backup" || return 1
+    fi
     systemctl daemon-reload || return 1
     if [[ $SAVED_DNS == 1 ]]; then
-        { echo 'delete table inet familytraffic_dns'; cat "$backup/stage/previous.nft"; } | nft -f - || return 1
+        {
+            if [[ $owner == opennebula:* ]]; then echo 'add table inet familytraffic_dns'; fi
+            echo 'delete table inet familytraffic_dns'
+            cat "$backup/stage/previous.nft"
+        } | nft -f - || return 1
         systemctl restart familytraffic-unbound || return 1
     fi
     dns_restore_profiles "$backup" || return 1
-    if systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved || return 1; fi
-    [[ $(readlink -f /etc/resolv.conf) == "$(cat "$backup/resolv-target")" ]] || return 1
-    cmp -s /etc/resolv.conf "$backup/resolv-content" || return 1
-    if [[ $SAVED_DNS == 1 ]]; then dns_local_ok || return 1; return 0; fi
-    echo 'Restoring previous resolver policy. External plaintext DNS may resume.' >&2
+    if [[ $owner == opennebula:* ]] || systemctl is-active --quiet systemd-resolved; then
+        systemctl restart systemd-resolved || return 1
+    fi
+    dns_restored_resolver "$backup" || return 1
+    if [[ $SAVED_DNS == 1 ]]; then dns_local_ok "$backup" || return 1; return 0; fi
     if systemctl is-active --quiet familytraffic-unbound; then systemctl stop familytraffic-unbound || return 1; fi
+    if [[ $owner == opennebula:* ]]; then
+        current=$(dns_opennebula_owner restoring) || return 1
+        dns_match_owner "$backup/stage" "$current" || return 1
+        if systemctl is-enabled --quiet familytraffic-dns-guard; then
+            systemctl disable familytraffic-dns-guard || return 1
+        fi
+        deployment_snapshot restore-guard "$backup" || return 1
+        systemctl daemon-reload || return 1
+    fi
+    echo 'Restoring previous resolver policy. External plaintext DNS may resume.' >&2
     if systemctl is-active --quiet familytraffic-dns-guard; then systemctl stop familytraffic-dns-guard || return 1; fi
     if nft list table inet familytraffic_dns >/dev/null 2>&1; then nft delete table inet familytraffic_dns || return 1; fi
 }

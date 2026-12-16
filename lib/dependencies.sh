@@ -1572,12 +1572,101 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     exit 0
 fi
 
+opennebula_policy_snapshot() {
+    local metadata
+    [[ -f $1 && ! -L $1 ]] || return 1
+    metadata=$(stat -c '%u:%g:%a:%h:%d:%i:%y:%z' "$1") || return 1
+    [[ $metadata == 0:0:755:1:* ]] || return 1
+    printf 'exit 0\n' | cmp -s - "$1" || return 1
+    printf '%s\n' "$metadata"
+    sha256sum "$1"
+}
+
+opennebula_package_units() {
+    local unit state property
+    for unit in unbound.service unbound-resolvconf.service; do
+        state=$(systemctl show -p LoadState -p ActiveState -p UnitFileState -p DropInPaths \
+            -p ExecMainStartTimestampMonotonic -p ActiveEnterTimestampMonotonic "$unit") || return 1
+        for property in "LoadState=$1" "UnitFileState=$2" ActiveState=inactive DropInPaths= \
+                ExecMainStartTimestampMonotonic=0 ActiveEnterTimestampMonotonic=0; do
+            grep -Fxq "$property" <<<"$state" || {
+                echo "Unexpected service state or override for $unit" >&2
+                return 1
+            }
+        done
+    done
+}
+
+opennebula_install_packages() (
+    local preset rules unit action pattern extra
+    preset=$(mktemp "$1/00-familytraffic-XXXXXX.preset") || return 1
+    trap 'rm -f -- "$preset" || exit 1' EXIT
+    trap 'exit 1' INT TERM HUP
+    printf 'disable unbound.service\ndisable unbound-resolvconf.service\n' >"$preset" || return 1
+
+    # systemd orders the effective presets. The first matching rule wins.
+    rules=$(systemd-analyze cat-config systemd/system-preset) || return 1
+    for unit in unbound.service unbound-resolvconf.service; do
+        while read -r action pattern extra; do
+            case $action in enable|disable|ignore) ;; *) continue ;; esac
+            # shellcheck disable=SC2254 # Preset unit names can be shell globs.
+            case $unit in $pattern) break ;; esac
+        done <<<"$rules"
+        if [[ $action != disable || -n $extra ]]; then
+            echo "Cannot confirm a disabling preset for $unit" >&2
+            return 1
+        fi
+    done
+    SYSTEMD_OFFLINE=1 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unbound nftables dnsutils ca-certificates
+)
+
+opennebula_stage_dns_packages() {
+    local policy=$1 presets=$2 before after paths dir file
+    before=$(opennebula_policy_snapshot "$policy") || {
+        echo 'Unsupported OpenNebula package policy. Check /usr/sbin/policy-rc.d.' >&2
+        return 1
+    }
+    opennebula_package_units not-found '' || return 1
+
+    # systemd omits drop-ins when the unit itself is absent.
+    paths=$(systemd-analyze unit-paths --system) || return 1
+    [[ -n $paths ]] || return 1
+    while IFS= read -r dir; do
+        for file in "$dir"/{unbound.service,unbound-resolvconf.service}{,.d} \
+                    "$dir"/{unbound-.service.d,service.d}/*.conf \
+                    "$dir"/*.{wants,requires,upholds}/{unbound.service,unbound-resolvconf.service}; do
+            if [[ -e $file || -L $file ]]; then
+                echo 'Existing Unbound service or override requires review.' >&2
+                return 1
+            fi
+        done
+    done <<<"$paths"
+
+    [[ -d $presets ]] || mkdir -m 755 "$presets" || return 1
+    [[ -O $presets && ! -L $presets && $(stat -c %a "$presets") == 7[0145][0145] ]] || return 1
+    opennebula_install_packages "$presets" || return 1
+    systemctl daemon-reload || return 1
+    if ! after=$(opennebula_policy_snapshot "$policy") || [[ $after != "$before" ]]; then
+        echo 'Cannot verify the original OpenNebula package policy after installation.' >&2
+        return 1
+    fi
+    opennebula_package_units loaded disabled
+}
+
 install_dns_dependencies() (
     if command -v unbound-checkconf && command -v nft && command -v dig && [[ -s /etc/ssl/certs/ca-certificates.crt ]]; then
         return 0
     fi
     command -v apt-get >/dev/null || return 1
     local policy=/usr/sbin/policy-rc.d
+    if [[ ${1:-} == opennebula ]]; then
+        if command -v unbound >/dev/null || command -v unbound-checkconf >/dev/null; then
+            echo 'Existing Unbound installation requires review.' >&2
+            return 1
+        fi
+        opennebula_stage_dns_packages "$policy" /run/systemd/system-preset
+        return
+    fi
     # Never replace an operator's package policy.
     if [[ -e $policy || -L $policy ]]; then
         echo 'Install unbound, nftables, dnsutils and ca-certificates under the existing package policy first.' >&2
