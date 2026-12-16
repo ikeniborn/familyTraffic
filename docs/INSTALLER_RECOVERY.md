@@ -55,6 +55,7 @@ Missing or conflicting evidence stops activation without a fallback to another o
 | NetworkManager | The service is active with `dns=none` and `unmanaged-devices=*`. All devices report `unmanaged`. |
 | Hostname | The short name matches the guest hostname. Both the short and fully qualified names have loopback aliases in `/etc/hosts`. The assigned suffix has at least two labels. |
 | Resolver | A regular, root-owned `/etc/resolv.conf` lists the provider nameservers in order, followed by one matching `domain` line. No separate search list is allowed. Active systemd-resolved reports those global servers and either that suffix or no global domain. |
+| Listeners | Only systemd-resolved listens on port 53. It owns both TCP and UDP sockets on `127.0.0.53` and `127.0.0.54`. |
 
 If you see `OpenNebula DNS conflict`, inspect the following state locally. Keep runtime context files private.
 
@@ -72,6 +73,8 @@ sudo ss -luntp 'sport = :53'
 
 Before activation, check for an unexpected listener, a symlink, conflicting resolved settings or a foreign hook at either managed path below.
 Repeat runs verify the saved DNS marker, managed files, hooks and socket owners. The installer never overwrites a foreign hook.
+The nftables rules file, both dedicated service units and the Docker dependency drop-in must match the generated contents and permissions exactly.
+Repeat runs leave these four files in place.
 If private DNS is required, keep the existing policy. Do not remove provider files or bypass a refusal.
 The installer rechecks ownership before activation and uses the guest agent's lock during file changes and restoration.
 If the context is busy, wait for the agent to finish. Leave its lock intact.
@@ -190,6 +193,7 @@ At other checkpoints, including `applying-dns` and `restoring`, only explicit re
 DNS and proxy service can remain interrupted until recovery succeeds.
 On OpenNebula, the snapshot includes both hook paths. Restoration checks the resolver and the previous hooks or their absence.
 An already managed deployment keeps its guard. Restoring an unmanaged deployment releases the new guard only after resolver verification.
+The installer removes the Docker dependency first, then the guard unit and finally its rules file.
 **Plaintext DNS may resume after restoration.**
 Do not make concurrent configuration or account changes during recovery.
 If restoration fails, keep the backup and guard. Investigate the failed step before retrying.

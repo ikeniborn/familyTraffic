@@ -10,17 +10,22 @@ import subprocess
 import sys
 
 if __package__:
-    from .deployment_snapshot import DNS_GUARD_FILES
-    from .managed_dns import render_unbound, valid_domain
+    from .deployment_snapshot import DNS_GUARD_FILES, DNS_OPENNEBULA_HOOKS as HOOKS
+    from .managed_dns import render_services, render_unbound, valid_domain
 else:
-    from deployment_snapshot import DNS_GUARD_FILES
-    from managed_dns import render_unbound, valid_domain
+    from deployment_snapshot import DNS_GUARD_FILES, DNS_OPENNEBULA_HOOKS as HOOKS
+    from managed_dns import render_services, render_unbound, valid_domain
 
 
-HOOKS = ('/etc/one-context.d/loc-11-familytraffic-dns', '/etc/one-context.d/net-16-familytraffic-dns')
 DROPIN = '/etc/systemd/resolved.conf.d/99-familytraffic.conf'
 UNBOUND = '/etc/unbound/familytraffic.conf'
-SERVICE_FILES = (*DNS_GUARD_FILES, '/etc/systemd/system/familytraffic-unbound.service')
+SERVICES_CONFIG = render_services(opennebula=True)
+SERVICE_FILES = {
+    '/etc/familytraffic-dns.nft': (SERVICES_CONFIG['guard'], 0o600),
+    '/etc/systemd/system/familytraffic-dns-guard.service': (SERVICES_CONFIG['guard-unit'], 0o644),
+    '/etc/systemd/system/familytraffic-unbound.service': (SERVICES_CONFIG['unbound-unit'], 0o644),
+    '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf': (SERVICES_CONFIG['docker-dropin'], 0o644),
+}
 NETPLAN = '/etc/netplan/50-one-context.yaml'
 SERVICES = ('one-context-local', 'one-context-online', 'one-context',
             'systemd-networkd', 'systemd-resolved', 'NetworkManager')
@@ -328,12 +333,10 @@ def listeners(managed):
 
 def check_managed(fqdn):
     files = provider_files(fqdn)
-    for path in SERVICE_FILES:
-        trusted(Path(path))
-    for name, (content, mode) in files.items():
+    for name, (content, mode) in (files | SERVICE_FILES).items():
         path = Path(name)
         require(stat.S_IMODE(trusted(path).st_mode) == mode and path.read_bytes() == content.encode(),
-                'Managed resolver file or provider hook changed')
+                'Managed DNS configuration or provider hook changed')
     cache = Path(UNBOUND)
     require(stat.S_IMODE(trusted(cache).st_mode) == 0o644, 'Unexpected Unbound file permissions')
     config = cache.read_bytes()

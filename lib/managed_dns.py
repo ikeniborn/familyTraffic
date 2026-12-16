@@ -13,6 +13,50 @@ TARGETS = (("1.1.1.1", "cloudflare-dns.com"),
 CA = "/etc/ssl/certs/ca-certificates.crt"
 
 
+def render_services(opennebula=False):
+    ordering = "Before=one-context-local.service\n" if opennebula else ""
+    return {
+        "guard": """add table inet familytraffic_dns
+delete table inet familytraffic_dns
+table inet familytraffic_dns {
+  chain output {
+    type filter hook output priority -10; policy accept;
+    oifname != "lo" udp dport 53 drop
+    oifname != "lo" tcp dport 53 drop
+  }
+}
+""",
+        "guard-unit": f"""[Unit]
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+{ordering}Wants=network-pre.target
+Conflicts=shutdown.target
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/familytraffic-dns.nft
+RemainAfterExit=yes
+[Install]
+WantedBy=sysinit.target
+""",
+        "unbound-unit": """[Unit]
+Requires=familytraffic-dns-guard.service
+After=familytraffic-dns-guard.service network.target
+Before=docker.service
+[Service]
+ExecStart=/usr/sbin/unbound -d -c /etc/unbound/familytraffic.conf
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+""",
+        "docker-dropin": """[Unit]
+Requires=familytraffic-dns-guard.service
+After=familytraffic-dns-guard.service familytraffic-unbound.service
+""",
+    }
+
+
 def valid_domain(name, min_labels=2):
     labels = name.split('.')
     return len(name) <= 253 and len(labels) >= min_labels and all(
@@ -132,6 +176,8 @@ if __name__ == "__main__":
                                  local_suffix=extra[0][7:] if extra else None), end="")
         except ValueError as error:
             sys.exit(str(error))
+    elif sys.argv[1] == "service":
+        print(render_services(opennebula=sys.argv[3:] == ["opennebula"])[sys.argv[2]], end="")
     elif sys.argv[1] == "probe":
         sys.exit(0 if available(sys.argv[2]) else 2)
     else:

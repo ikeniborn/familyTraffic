@@ -365,6 +365,26 @@ seal_fixture() {
     [ ! -e "$second" ]
 }
 
+@test "an interrupted repeat activation leaves the verified boot files in place" {
+    seal_fixture
+    local etc=$BATS_TEST_TMPDIR/etc stage=$BACKUP/stage before
+    local -a files=("$etc"/{familytraffic-dns.nft,systemd/system/{familytraffic-dns-guard.service,familytraffic-unbound.service,docker.service.d/99-familytraffic-dns.conf}})
+    mkdir -p "$etc"/{unbound,systemd/system,one-context.d}
+    # Redirect all installation paths to this guest fixture.
+    source <(sed -e '/^source /d' -e "s|/etc/|$etc/|g" "$DNS_LIB/dns_policy.sh")
+    systemctl() { return 0; }
+    nft() { return 0; }
+    render_dns_guard >"$stage/guard.nft"
+    SAVED_DNS=0 dns_activate "$stage" "$BACKUP"
+    before=$(stat -c '%d:%i:%z:%a:%s' "${files[@]}")
+    grep -Fxq 'Before=one-context-local.service' "${files[1]}"
+    render_dns_guard_unit() { kill -KILL "$BASHPID"; }
+    systemctl() { [[ $1 != daemon-reload ]] || kill -KILL "$BASHPID"; }
+    run dns_activate "$stage" "$BACKUP"
+    [ "$status" -eq 137 ]
+    [ "$(stat -c '%d:%i:%z:%a:%s' "${files[@]}")" = "$before" ]
+}
+
 @test "restoration refuses replaced or linked provider hooks and allows interrupted writes" {
     prepare_fixture
     dns_prepare "$BACKUP/stage"
@@ -486,4 +506,62 @@ seal_fixture() {
     run dns_restore "$BACKUP"
     [ "$status" -eq 1 ]
     [ ! -e "$BACKUP/calls" ]
+}
+
+@test "managed OpenNebula recovery restores the saved guard even after a reboot lost the table" {
+    seal_fixture
+    SAVED_DNS=0 dns_opennebula_install_hooks "$BACKUP/stage"
+    echo 'table inet familytraffic_dns { }' >"$BACKUP/stage/previous.nft"
+    systemctl() { return 0; }
+    nft() {
+        [[ $* == '-f -' ]] || return 1
+        cat >"$BACKUP/batch"
+        [[ $(cat "$BACKUP/batch") == $'add table inet familytraffic_dns\ndelete table inet familytraffic_dns\ntable inet familytraffic_dns { }' ]]
+    }
+    dns_local_ok() { return 0; }
+    dns_restore "$BACKUP"
+}
+
+@test "a hook appearing during service disable leaves the guard and pending operation intact" {
+    transaction_fixture
+    hook_fixture
+    deployment_snapshot() {
+        python3 -B - "$DNS_LIB" "$1" "$2" "$BATS_TEST_TMPDIR" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import deployment_snapshot as deployment
+action, backup, root = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+deployment.DNS_GUARD_FILES = tuple(str(root / name) for name in ('docker.conf', 'guard.service', 'guard.nft'))
+deployment.DNS_OPENNEBULA_HOOKS = tuple(str(root / name) for name in ('loc-11-familytraffic-dns', 'net-16-familytraffic-dns'))
+if action == 'snapshot':
+    deployment.snapshot(backup, [*deployment.DNS_GUARD_FILES, *deployment.DNS_OPENNEBULA_HOOKS])
+elif action == 'verify':
+    deployment.verify(backup)
+elif action != 'checkpoint':
+    deployment.restore(backup, action)
+PY
+    }
+    save_inventory
+    python3 -B "$DNS_LIB/opennebula_dns.py" render "${token#*:}" "$BACKUP/stage"
+    touch "$BACKUP"/{dns-started,resolv-target,resolv-content,profiles,stage/{previous.nft,guard.nft,unbound.conf}}
+    seal_inventory
+    mkdir "$DEPLOY_ROOT"
+    echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending"
+    touch "$BATS_TEST_TMPDIR"/{docker.conf,guard.service,guard.nft}
+    dns_with_context_lock() { shift; dns_opennebula_lock "$BATS_TEST_TMPDIR/one-context.lock" "$@"; }
+    systemctl() {
+        if [[ $* == 'disable familytraffic-unbound' ]]; then
+            echo foreign >"${DNS_OPENNEBULA_HOOKS[0]}"
+            chmod 755 "${DNS_OPENNEBULA_HOOKS[0]}"
+        fi
+    }
+    dns_restore() { touch "$BACKUP/released"; }
+    run restore_generation
+    [ "$status" -eq 1 ]
+    [[ $output == *'OpenNebula DNS conflict'* ]]
+    [ "$(cat "${DNS_OPENNEBULA_HOOKS[0]}")" = foreign ]
+    [ -e "$DEPLOY_ROOT/.reinstall-pending" ]
+    [ ! -e "$BACKUP/released" ] && [ ! -d "$BATS_TEST_TMPDIR/one-context.lock" ]
+    for file in docker.conf guard.service guard.nft; do [ -e "$BATS_TEST_TMPDIR/$file" ]; done
 }

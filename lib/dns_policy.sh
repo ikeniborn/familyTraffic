@@ -2,17 +2,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/managed_dns.sh"
 
 render_dns_guard() {
-    cat <<'NFT'
-add table inet familytraffic_dns
-delete table inet familytraffic_dns
-table inet familytraffic_dns {
-  chain output {
-    type filter hook output priority -10; policy accept;
-    oifname != "lo" udp dport 53 drop
-    oifname != "lo" tcp dport 53 drop
-  }
-}
-NFT
+    python3 -B "$DNS_LIB/managed_dns.py" service guard
 }
 
 dns_guard_preflight() {
@@ -273,48 +263,28 @@ dns_opennebula_install_hooks() {
 }
 
 render_dns_guard_unit() {
-    cat <<'UNIT' || return 1
-[Unit]
-DefaultDependencies=no
-After=local-fs.target
-Before=network-pre.target shutdown.target
-UNIT
-    if [[ $1 == opennebula:* ]]; then
-        printf 'Before=one-context-local.service\n' || return 1
-    fi
-    cat <<'UNIT'
-Wants=network-pre.target
-Conflicts=shutdown.target
-[Service]
-Type=oneshot
-ExecStart=/usr/sbin/nft -f /etc/familytraffic-dns.nft
-RemainAfterExit=yes
-[Install]
-WantedBy=sysinit.target
-UNIT
+    python3 -B "$DNS_LIB/managed_dns.py" service guard-unit "${1%%:*}"
 }
 
 dns_activate() {
     local stage=$1 backup=$2 owner
     owner=$(cat "$stage/owner") || return 1
-    install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
-    install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
-    render_dns_guard_unit "$owner" >/etc/systemd/system/familytraffic-dns-guard.service || return 1
-    cat >/etc/systemd/system/familytraffic-unbound.service <<'UNIT' || return 1
-[Unit]
-Requires=familytraffic-dns-guard.service
-After=familytraffic-dns-guard.service network.target
-Before=docker.service
-[Service]
-ExecStart=/usr/sbin/unbound -d -c /etc/unbound/familytraffic.conf
-Restart=on-failure
-RestartSec=2
-[Install]
-WantedBy=multi-user.target
-UNIT
-    install -d /etc/systemd/system/docker.service.d || return 1
-    printf '[Unit]\nRequires=familytraffic-dns-guard.service\nAfter=familytraffic-dns-guard.service familytraffic-unbound.service\n' \
-        >/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf || return 1
+    if [[ $owner == opennebula:* && ${SAVED_DNS:-0} == 1 ]]; then
+        # Discovery verified the boot files. Only Unbound's discard-timeout support can change.
+        if ! cmp -s "$stage/unbound.conf" /etc/unbound/familytraffic.conf; then
+            dns_install_atomic 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
+        fi
+    else
+        install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
+        install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
+        render_dns_guard_unit "$owner" >/etc/systemd/system/familytraffic-dns-guard.service || return 1
+        python3 -B "$DNS_LIB/managed_dns.py" service unbound-unit >/etc/systemd/system/familytraffic-unbound.service || return 1
+        install -d /etc/systemd/system/docker.service.d || return 1
+        python3 -B "$DNS_LIB/managed_dns.py" service docker-dropin >/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf || return 1
+        if [[ $owner == opennebula:* ]]; then
+            chmod 644 /etc/systemd/system/{familytraffic-dns-guard.service,familytraffic-unbound.service,docker.service.d/99-familytraffic-dns.conf} || return 1
+        fi
+    fi
     systemctl daemon-reload || return 1
     systemctl enable familytraffic-dns-guard familytraffic-unbound || return 1
     # Replacing the table must not stop units that require the guard.
@@ -404,7 +374,11 @@ dns_restore() {
     fi
     systemctl daemon-reload || return 1
     if [[ $SAVED_DNS == 1 ]]; then
-        { echo 'delete table inet familytraffic_dns'; cat "$backup/stage/previous.nft"; } | nft -f - || return 1
+        {
+            if [[ $owner == opennebula:* ]]; then echo 'add table inet familytraffic_dns'; fi
+            echo 'delete table inet familytraffic_dns'
+            cat "$backup/stage/previous.nft"
+        } | nft -f - || return 1
         systemctl restart familytraffic-unbound || return 1
     fi
     dns_restore_profiles "$backup" || return 1

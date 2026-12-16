@@ -58,6 +58,47 @@ Cache=no
 """
 LOCAL_HOOK = 'loc-11-familytraffic-dns'
 NETWORK_HOOK = 'net-16-familytraffic-dns'
+BOOT_FILES = {
+    '/etc/familytraffic-dns.nft': """add table inet familytraffic_dns
+delete table inet familytraffic_dns
+table inet familytraffic_dns {
+  chain output {
+    type filter hook output priority -10; policy accept;
+    oifname != "lo" udp dport 53 drop
+    oifname != "lo" tcp dport 53 drop
+  }
+}
+""",
+    '/etc/systemd/system/familytraffic-dns-guard.service': """[Unit]
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Before=one-context-local.service
+Wants=network-pre.target
+Conflicts=shutdown.target
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/familytraffic-dns.nft
+RemainAfterExit=yes
+[Install]
+WantedBy=sysinit.target
+""",
+    '/etc/systemd/system/familytraffic-unbound.service': """[Unit]
+Requires=familytraffic-dns-guard.service
+After=familytraffic-dns-guard.service network.target
+Before=docker.service
+[Service]
+ExecStart=/usr/sbin/unbound -d -c /etc/unbound/familytraffic.conf
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+""",
+    '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf': """[Unit]
+Requires=familytraffic-dns-guard.service
+After=familytraffic-dns-guard.service familytraffic-unbound.service
+""",
+}
 RESOLVED_PID = ('systemctl', 'show', '-p', 'MainPID', '--value', 'systemd-resolved')
 UNBOUND_PID = ('systemctl', 'show', '-p', 'MainPID', '--value', 'familytraffic-unbound')
 LINKS = '\nLink 2 (ens3):\nLink 3 (ens4):\nLink 4 (docker0):\n'
@@ -318,11 +359,9 @@ class OwnerTest(unittest.TestCase):
             '/etc/systemd/resolved.conf.d/99-familytraffic.conf': RESOLVED,
             '/etc/unbound/familytraffic.conf': managed_dns.render_unbound(
                 supports_discard_timeout=True, local_suffix='edge.example'),
-            '/etc/familytraffic-dns.nft': 'table inet familytraffic_dns {}\n',
-            '/etc/systemd/system/familytraffic-dns-guard.service': '[Unit]\n',
-            '/etc/systemd/system/familytraffic-unbound.service': '[Unit]\n',
-            '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf': '[Unit]\n',
+            **BOOT_FILES,
         })
+        self.metadata['/etc/familytraffic-dns.nft'] = {'st_mode': stat.S_IFREG | 0o600}
         for name in (LOCAL_HOOK, NETWORK_HOOK):
             self.files['/etc/one-context.d/' + name] = dns.render_hook('node.edge.example')
         self.directories.update(str(p) for name in self.files for p in Path(name).parents)
@@ -343,11 +382,7 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
 
     def test_restoring_owner_allows_only_the_retained_boot_guard(self):
-        self.files.update({
-            '/etc/familytraffic-dns.nft': 'table inet familytraffic_dns {}\n',
-            '/etc/systemd/system/familytraffic-dns-guard.service': '[Unit]\n',
-            '/etc/systemd/system/docker.service.d/99-familytraffic-dns.conf': '[Unit]\n',
-        })
+        self.files.update({name: data for name, data in BOOT_FILES.items() if not name.endswith('unbound.service')})
         self.directories.update(str(p) for name in self.files for p in Path(name).parents)
         self.check_refusal('0')
         with patch('sys.stdout', new_callable=io.StringIO) as stdout:
@@ -378,6 +413,21 @@ class OwnerTest(unittest.TestCase):
                 for change in (dict(st_mode=stat.S_IFREG | 0o700), dict(st_uid=1), dict(st_nlink=2)):
                     with patch.dict(self.metadata, {path: change}):
                         self.check_refusal('1')
+
+    def test_saved_boot_files_require_exact_settings_before_takeover(self):
+        self.install_managed()
+        self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
+        for path, original in BOOT_FILES.items():
+            with self.subTest(path=path), patch.dict(self.files):
+                del self.files[path]
+                self.assertIn('Missing managed DNS', self.check_refusal('1'))
+            for content in ('', original[:-1], original.replace('familytraffic', 'another'),
+                            original.replace('Before=one-context-local.service\n', '')):
+                if content != original:
+                    with self.subTest(path=path, content=content), patch.dict(self.files, {path: content}):
+                        self.check_refusal('1')
+            with self.subTest(path=path), patch.dict(self.metadata, {path: {'st_mode': stat.S_IFREG | 0o700}}):
+                self.check_refusal('1')
 
     def test_saved_settings_reject_extra_domains_servers_or_overrides(self):
         self.install_managed()

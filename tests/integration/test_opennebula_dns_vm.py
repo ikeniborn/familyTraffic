@@ -226,9 +226,17 @@ class OpenNebulaAcceptance(unittest.TestCase):
 
     def assert_upstream(self, vm):
         vm.run(CACHE)
-        self.assertIn("1.1.1.1", {peer for peer, _ in queries(vm)})
+        start = len(list(queries(vm)))
+        challenge = f"primary-{time.monotonic_ns()}.example"
+        answer = vm.run(f"""cd /root/src
+python3 -B - <<'PY'
+from lib.managed_dns import probe_dot
+print(probe_dot("1.1.1.1", "cloudflare-dns.com", "{challenge}"))
+PY""")
+        self.assertEqual(answer, "93.184.216.34")
+        self.assertIn(("1.1.1.1", wire_name(challenge)), list(queries(vm))[start:])
         vm.run(UPSTREAM)
-        records = list(queries(vm))
+        records = list(queries(vm))[start:]
         names = {name for _, name in records}
         for name in ("baretxt", "baresrv", "barehttps", "delayed.example"):
             self.assertIn(wire_name(name), names)
