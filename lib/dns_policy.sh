@@ -175,7 +175,7 @@ dns_restore() {
     if systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved || return 1; fi
     [[ $(readlink -f /etc/resolv.conf) == "$(cat "$backup/resolv-target")" ]] || return 1
     cmp -s /etc/resolv.conf "$backup/resolv-content" || return 1
-    if [[ $SAVED_DNS == 1 ]]; then dns_local_ok; return; fi
+    if [[ $SAVED_DNS == 1 ]]; then dns_local_ok || return 1; return 0; fi
     echo 'Restoring previous resolver policy. External plaintext DNS may resume.' >&2
     if systemctl is-active --quiet familytraffic-unbound; then systemctl stop familytraffic-unbound || return 1; fi
     if systemctl is-active --quiet familytraffic-dns-guard; then systemctl stop familytraffic-dns-guard || return 1; fi

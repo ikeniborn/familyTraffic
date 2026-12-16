@@ -52,3 +52,21 @@ setup() {
     run dns_local_ok
     [ "$status" -ne 0 ]
 }
+@test "verified managed rollback in an exit trap does not inherit the interrupted status" {
+    local backup=$BATS_TEST_TMPDIR
+    mkdir "$backup/stage"
+    touch "$backup/stage/previous.nft" "$backup/profiles"
+    readlink -f /etc/resolv.conf >"$backup/resolv-target"
+    cp /etc/resolv.conf "$backup/resolv-content"
+    run bash -c '
+        source lib/dns_policy.sh
+        SAVED_DNS=1
+        systemctl() { return 0; }
+        nft() { cat >/dev/null; }
+        dns_local_ok() { return 0; }
+        trap "dns_restore $1 && echo restored" EXIT
+        exit 1
+    ' _ "$backup"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *restored* ]]
+}
