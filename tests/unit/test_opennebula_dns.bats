@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 
 setup() {
-    source lib/dependencies.sh
+    source "$BATS_TEST_DIRNAME/../../lib/dependencies.sh"
     unset SYSTEMD_OFFLINE
     systemd-analyze() {
         case "$*" in
@@ -162,4 +162,252 @@ package_fixture() {
         rm -r "$BATS_TEST_TMPDIR/units"
     done
     [ ! -e "$BATS_TEST_TMPDIR/installed" ]
+}
+
+transaction_fixture() {
+    source "$BATS_TEST_DIRNAME/../../lib/deployment_transaction.sh"
+    chmod 700 "$BATS_TEST_TMPDIR"
+    BACKUP=$BATS_TEST_TMPDIR/backup DEPLOY_ROOT=$BATS_TEST_TMPDIR/root
+    export FT_DNS_CANDIDATE=1 SAVED_DNS=0 OPERATION=fresh
+    token=opennebula:node.sub.edge.example
+    dns_opennebula_present() { return 0; }
+    dns_opennebula_owner() { echo "$token"; }
+    systemctl() { return 1; }
+    ufw() { echo inactive; }
+    deployment_snapshot() {
+        case $1 in
+            snapshot) mkdir "$2" && printf '%s\n' "${@:3}" >"$2/files" && touch "$2/checksum" ;;
+            verify|unchanged) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+}
+
+@test "OpenNebula validates initial and saved owners before active NetworkManager" {
+    transaction_fixture
+    systemctl() { return 0; }
+    resolvectl() { echo Global:; }
+    dns_opennebula_owner() { echo "$token-$1"; }
+    [ "$(dns_owner)" = "$token-0" ]
+    [ "$(SAVED_DNS=1 dns_owner)" = "$token-1" ]
+    dns_opennebula_owner() { echo 'OpenNebula DNS conflict' >&2; return 1; }
+    run dns_owner
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'OpenNebula DNS conflict'* ]]
+    dns_opennebula_present() { return 1; }
+    [ "$(dns_owner)" = NetworkManager ]
+}
+
+@test "only the provider snapshot includes both hooks and its staged owner" {
+    transaction_fixture
+    save_inventory
+    grep -Fxq /etc/one-context.d/loc-11-familytraffic-dns "$BACKUP/files"
+    grep -Fxq /etc/one-context.d/net-16-familytraffic-dns "$BACKUP/files"
+    [ "$(cat "$BACKUP/stage/owner")" = "$token" ]
+    [ "$(stat -c %a "$BACKUP/stage")" = 700 ]
+    dns_profiles "$BACKUP"
+    [ -f "$BACKUP/profiles" ] && [ ! -s "$BACKUP/profiles" ]
+    dns_owner() { echo NetworkManager; }
+    BACKUP=$BATS_TEST_TMPDIR/ordinary save_inventory
+    [[ $(cat "$BATS_TEST_TMPDIR/ordinary/files") != *one-context* ]]
+}
+
+hook_fixture() {
+    DNS_OPENNEBULA_HOOKS=("$BATS_TEST_TMPDIR/loc-11-familytraffic-dns" "$BATS_TEST_TMPDIR/net-16-familytraffic-dns")
+}
+
+prepare_fixture() {
+    transaction_fixture
+    timedatectl() { echo yes; }
+    ss() { echo 'tcp LISTEN 0 4096 127.0.0.1:53 0.0.0.0:* users:(("systemd-resolve",pid=10,fd=5))'; }
+    ip() { echo 'inet6 ::1/128 scope host'; }
+    unbound-checkconf() { [[ $1 == -o || -s $1 ]]; }
+    install_dns_dependencies() { echo "$1" >"$BACKUP/package-owner"; }
+    dns_probe() { [[ $1 == example.org ]]; }
+    export SAVED_DNS=1
+    systemctl() { [[ ${!#} == familytraffic-unbound ]]; }
+    save_inventory
+    hook_fixture
+}
+
+seal_fixture() {
+    prepare_fixture
+    dns_prepare "$BACKUP/stage"
+    dns_profiles "$BACKUP"
+    touch "$BACKUP/resolv-target" "$BACKUP/resolv-content" "$BACKUP/stage/previous.nft" "$BACKUP/stage/guard.nft"
+    seal_inventory
+}
+
+@test "provider staging rejects a changed suffix before provisioning and keeps the snapshot token" {
+    prepare_fixture
+    token=opennebula:node.other.example run dns_prepare "$BACKUP/stage"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'owner changed'* ]]
+    [ ! -e "$BACKUP/package-owner" ]
+    [ "$(cat "$BACKUP/stage/owner")" = opennebula:node.sub.edge.example ]
+}
+
+@test "validated provider staging isolates the cache and seals owner and executable hook bytes" {
+    seal_fixture
+    local stage=$BACKUP/stage
+    [ "$(cat "$BACKUP/package-owner")" = opennebula ]
+    grep -Fxq '  interface: 127.0.0.2' "$stage/unbound.conf"
+    grep -Fxq '  local-zone: "sub.edge.example." always_nxdomain' "$stage/unbound.conf"
+    [[ $(cat "$stage/unbound.conf") != *'interface: ::1'* ]]
+    grep -Fxq 'DNSStubListenerExtra=127.0.0.1' "$stage/resolved.conf"
+    validate_inventory
+    for file in owner loc-11-familytraffic-dns net-16-familytraffic-dns; do
+        cp -p "$stage/$file" "$stage/original"
+        echo replaced >"$stage/$file"
+        run validate_inventory
+        [ "$status" -ne 0 ]
+        mv "$stage/original" "$stage/$file"
+    done
+    validate_inventory
+}
+
+@test "the guest lock refuses contention and only releases its own acquisition on failure or interruption" {
+    transaction_fixture
+    local path=$BATS_TEST_TMPDIR/one-context.lock
+    mkdir "$path"
+    run dns_opennebula_lock "$path" touch "$BATS_TEST_TMPDIR/ran"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'OpenNebula context is busy'* ]]
+    [ -d "$path" ] && [ ! -e "$BATS_TEST_TMPDIR/ran" ]
+    rmdir "$path"
+    fail_locked() { [ -d "$path" ] && return 17; }
+    run dns_opennebula_lock "$path" fail_locked
+    [ "$status" -eq 17 ]
+    [ ! -e "$path" ]
+    interrupt_locked() { kill -TERM "$BASHPID"; }
+    run dns_opennebula_lock "$path" interrupt_locked
+    [ "$status" -eq 1 ]
+    [ ! -e "$path" ]
+}
+
+@test "owner or live snapshot drift stops activation before a pending marker or rollback" {
+    seal_fixture
+    dns_activate() { touch "$BACKUP/applied"; }
+    token=opennebula:node.other.example run start_generation
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'owner changed'* ]]
+    deployment_snapshot() { [[ $1 != unchanged ]]; }
+    run start_generation
+    [ "$status" -eq 1 ]
+    [ ! -e "$DEPLOY_ROOT/.reinstall-pending" ]
+    [ ! -e "$BACKUP/dns-started" ] && [ ! -e "$BACKUP/applied" ]
+}
+
+@test "restoration refuses replaced or linked provider hooks and allows interrupted writes" {
+    prepare_fixture
+    dns_prepare "$BACKUP/stage"
+    dns_opennebula_check_hooks "$BACKUP/stage"
+    for file in "${DNS_OPENNEBULA_HOOKS[@]}"; do
+        [[ $file == "$BATS_TEST_TMPDIR/"* ]]
+        dns_install_atomic 755 "$BACKUP/stage/${file##*/}" "$file"
+        dns_opennebula_check_hooks "$BACKUP/stage"
+        echo foreign >"$file"
+        run dns_opennebula_check_hooks "$BACKUP/stage"
+        [ "$status" -eq 1 ]
+        rm "$file"
+        ln -s "$BACKUP/stage/${file##*/}" "$file"
+        run dns_opennebula_check_hooks "$BACKUP/stage"
+        [ "$status" -eq 1 ]
+        rm "$file"
+    done
+}
+
+@test "local verification requires the saved provider owner and the guard's early ordering" {
+    transaction_fixture
+    save_inventory
+    grep -Fxq 'Before=one-context-local.service' <<<"$(render_dns_guard_unit "$token")"
+    [[ $(render_dns_guard_unit resolved) != *one-context* ]]
+    systemctl() { return 0; }
+    unbound-checkconf() { return 0; }
+    nft() { render_dns_guard; }
+    ss() { echo 127.0.0.1:53; }
+    resolvectl() { echo 'Global: 127.0.0.1'; }
+    awk() { echo 127.0.0.1; }
+    dns_opennebula_owner() { [[ $1 == 1 ]] && echo "$token"; }
+    dns_local_ok
+    token=opennebula:node.other.example run dns_local_ok
+    [ "$status" -ne 0 ]
+    dns_opennebula_owner() { return 1; }
+    run dns_local_ok
+    [ "$status" -ne 0 ]
+}
+
+@test "legacy restoration keeps the guard until the original resolver and hooks are verified" {
+    transaction_fixture
+    save_inventory
+    dns_profiles "$BACKUP"
+    hook_fixture
+    echo /etc/resolv.conf >"$BACKUP/resolv-target"
+    readlink() { echo /etc/resolv.conf; }
+    cmp() {
+        if [[ $2 == /etc/resolv.conf ]]; then [[ $3 == "$BACKUP/resolv-content" ]]; else command cmp "$@"; fi
+    }
+    systemctl() { echo "$*" >>"$BACKUP/calls"; }
+    nft() { echo "$*" >>"$BACKUP/calls"; }
+    dns_opennebula_owner() {
+        [[ $1 == 0 ]] && grep -Fxq 'stop familytraffic-unbound' "$BACKUP/calls" || return 1
+        echo "$token"
+    }
+    token=opennebula:node.other.example run dns_restore "$BACKUP"
+    [ "$status" -ne 0 ]
+    [[ $(cat "$BACKUP/calls") != *'stop familytraffic-dns-guard'* && $(cat "$BACKUP/calls") != *'delete table'* ]]
+    dns_restore "$BACKUP"
+    grep -Fxq 'stop familytraffic-dns-guard' "$BACKUP/calls"
+    grep -Fxq 'delete table inet familytraffic_dns' "$BACKUP/calls"
+}
+
+@test "rollback restores the snapshot exactly once under the provider lock and never before activation" {
+    seal_fixture
+    mkdir "$DEPLOY_ROOT"
+    local path=$BATS_TEST_TMPDIR/one-context.lock
+    dns_opennebula_lock() (
+        [[ $1 == /run/one-context/one-context.lock ]] || return 1
+        shift
+        mkdir "$path" || return 1
+        trap 'rmdir "$path"' EXIT
+        "$@"
+    )
+    deployment_snapshot() {
+        if [[ $1 == restore ]]; then
+            echo snapshot >>"$BACKUP/restores"
+            [ -d "$path" ] || return 1
+        fi
+    }
+    dns_restore() { [ -d "$path" ] && echo resolver >>"$BACKUP/restores"; }
+    echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending"
+    restore_generation
+    [ ! -e "$BACKUP/restores" ]
+    echo "$BACKUP" >"$DEPLOY_ROOT/.reinstall-pending"
+    touch "$BACKUP/dns-started"
+    echo foreign >"$BATS_TEST_TMPDIR/loc-11-familytraffic-dns"
+    run restore_generation
+    [ "$status" -eq 1 ]
+    [ ! -e "$path" ] && [ -e "$DEPLOY_ROOT/.reinstall-pending" ]
+    [ ! -e "$BACKUP/restores" ]
+    rm "$BATS_TEST_TMPDIR/loc-11-familytraffic-dns"
+    restore_generation
+    [ "$(cat "$BACKUP/restores")" = $'snapshot\nresolver' ]
+    [ ! -e "$path" ] && [ ! -e "$DEPLOY_ROOT/.reinstall-pending" ]
+}
+
+@test "resolver restoration rejects hook drift between the file restore and service reload" {
+    seal_fixture
+    echo /etc/resolv.conf >"$BACKUP/resolv-target"
+    readlink() { echo /etc/resolv.conf; }
+    cmp() { [[ $2 == /etc/resolv.conf ]]; }
+    systemctl() { echo "$*" >>"$BACKUP/calls"; }
+    nft() { return 1; }
+    run dns_restore "$BACKUP"
+    [ "$status" -eq 1 ]
+    [ ! -e "$BACKUP/calls" ]
+    SAVED_DNS=0
+    echo foreign >"$BATS_TEST_TMPDIR/net-16-familytraffic-dns"
+    run dns_restore "$BACKUP"
+    [ "$status" -eq 1 ]
+    [ ! -e "$BACKUP/calls" ]
 }
