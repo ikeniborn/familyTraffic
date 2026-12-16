@@ -88,6 +88,9 @@ jobs:
       - name: Run unit suite
         run: bats --print-output-on-failure tests/unit/
 
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests/unit -p 'test_*.py'
+
       # Parse-only. These suites need a deployed familytraffic container, so
       # they cannot execute in CI — but a syntax error in them should still
       # break the build rather than surface months later.

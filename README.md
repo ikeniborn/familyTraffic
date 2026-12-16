@@ -84,7 +84,9 @@ sudo ./install.sh
 
 **Детальная инструкция:** [docs/GUIDES.md](docs/GUIDES.md)
 
-SSH/UFW setup and proxy users after installation: [installer guide](docs/INSTALLER_RECOVERY.md).
+Run the installer again in a terminal to recover saved settings or change enabled ports.
+Exit is the default. Proxy installation and reinstallation enable host-wide encrypted DNS and block external port 53.
+Review the [installer and recovery guide](docs/INSTALLER_RECOVERY.md) before confirming a change.
 
 ---
 

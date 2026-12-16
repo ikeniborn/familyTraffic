@@ -6,11 +6,68 @@ Keep the deployment's `.env`, nginx configuration, Xray configuration, user data
 The `FT_SERVICE_MODE` value and the five `FT_*_PORT` fields describe the selected external services. Empty port fields disable individual endpoints.
 A proxy-only installation has no Reality keys. A healthy proxy with no users has a private setup account and a blocking route.
 
-When a port is occupied, identify its owner and select a free public port in the fresh-install wizard.
-For an existing deployment, use the installed management commands. They resolve legacy settings from the saved flags, listeners and receivers.
-If those sources disagree, inspect the reported field and restore a matching backup before retrying a configuration change.
+Run the installer from a complete, reviewed checkout. Keep a second management session open during changes.
 
+```bash
+sudo bash install.sh
+```
 
+| Existing deployment | Effect |
+|---|---|
+| Enter, 3 or timeout | Exit without applying a change. |
+| 1 — Recover saved settings | Reconcile the current service mode, enabled ports and saved DNS policy. A missing DNS marker keeps legacy host resolution. |
+| 2 — Reinstall and select ports | Enter a new TCP port for each enabled service or press Enter to keep its value. Proxy and combined modes enable managed DNS even when ports stay unchanged. |
+
+Review the proposed endpoints, interruption warning and backup location. Type `YES` to apply the choice.
+Cancellation, EOF and noninteractive reruns cannot authorize changes. Old cleanup flags cannot remove a deployment.
+If saved settings, listener ownership or legacy resources conflict, resolve the reported discrepancy first.
+Do not delete the database or the previous configuration. Recovery needs the deployment's local Docker image and matching files.
+Use the separate security reconciler below when an older image needs an upgrade.
+
+The installer acquires deployment and user locks. It saves a private snapshot under `/var/backups/familytraffic/<id>`.
+Treat the backup as a secret. It can contain private keys, client credentials and network profiles.
+Keep earlier backups until verification is complete. A local activation error returns failure even after a successful rollback.
+After a port change, update client profiles from the regenerated exports. An existing account keeps its credentials.
+
+## Managed DNS and interrupted work
+
+Fresh proxy and combined installs use a shared Unbound cache. VPN-only setup keeps the host DNS policy.
+A successful managed installation records `FT_MANAGED_DNS=1` in the deployment's `.env`.
+The host and host-network container use loopback. Unbound verifies Cloudflare, Google and Quad9 over TCP 853.
+Check time synchronization, the system CA store, TCP 853 access, and available RAM first.
+The installer refuses unsupported resolver owners, conflicting listeners, split DNS or incompatible firewall management.
+It supports static resolver files and compatible NetworkManager and systemd-resolved configurations.
+Review the active profiles before proceeding. Automatic DNS from DHCP is ignored on managed profiles.
+
+The RRset and message caches are sized at 64 MiB and 32 MiB. Allow additional memory for the process and other services.
+After refresh failure or delay, an eligible entry can remain usable for at most 86,400 seconds past expiry.
+Entries can be evicted earlier. Restarting Unbound clears the cache.
+The dedicated nftables output table blocks external UDP and TCP destination port 53 over IPv4 and IPv6.
+This affects every host process and host-network container, including applications with hard-coded DNS servers.
+The table leaves forwarded networks and SSH input rules alone. Docker startup requires the DNS guard.
+Client DNS settings and the route to the proxy remain independent of this host policy.
+
+If encrypted providers stop responding, uncached queries can fail. The guard stays active.
+Exit status 2 during verification indicates unfinished work. Read the reported backup's `state.json`.
+Keep the `.reinstall-pending` marker. Run the installer again in a terminal.
+Choose 2 to retry verification after an outage. A retry may restart Unbound to clear failed upstream state.
+Choose 1 to restore the previous snapshot after an interruption. This can restore a plaintext resolver.
+Do not make concurrent configuration or account changes during recovery.
+If restoration fails, keep the backup and guard. Investigate the failed step before retrying.
+
+Verify a second SSH connection and the expected public ports. On a managed host, inspect the policy and test both DNS paths.
+
+```bash
+sudo systemctl is-active familytraffic-dns-guard familytraffic-unbound
+sudo nft list table inet familytraffic_dns
+resolvectl dns
+dig @127.0.0.1 example.org A
+sudo docker exec familytraffic cat /etc/resolv.conf
+sudo docker exec familytraffic nslookup example.org
+sudo familytraffic-security check
+```
+
+Skip the resolved query on static hosts without systemd-resolved. Never inject outages on a live server.
 
 ## SSH and UFW
 
@@ -34,7 +91,7 @@ An inactive firewall is enabled only after the requested inbound permissions pas
 verification. Invalid input or an application failure still stops installation;
 ordinary existing-rule conflicts are resolved automatically.
 
-The installer does not reset or disable UFW or delete legacy port rules.
+Reinstallation retires superseded project grants. Custom grants require operator review.
 
 ```bash
 sudo env FT_SSH_ALLOW_FROM=192.0.2.7 ./install.sh
@@ -138,3 +195,22 @@ FT_UFW_TEST_IMAGE=familytraffic-security-node:local python3 tests/integration/te
 The installer accepts space-separated numeric IPv4/IPv6 addresses and CIDRs for SSH and proxy authentication exclusions. Set `FT_FAIL2BAN_ALLOWLIST` for noninteractive input. Empty input preserves existing exclusions. New entries extend each jail's current exclusions; repeated installations preserve them.
 
 The installer stores exclusions in `/etc/fail2ban/jail.d/zz-familytraffic-allowlist.local`. This setting does not grant firewall access. Existing ban thresholds remain unchanged. Invalid addresses are rejected before this file is written.
+
+## Disposable acceptance environment
+
+Use a dedicated Ubuntu 24.04 cloud image in qcow2 format. Never attach a production disk.
+Prepare a test-only SSH key for the cloud image's ubuntu account. The guest account needs passwordless sudo.
+Use NetworkManager with the DHCP connection named netplan-ens3, systemd-resolved, no swap and no automatic package upgrades.
+Before isolation, install docker.io, docker-compose-v2, dnsutils, ufw, nftables, tcpdump, unbound, jq, fail2ban, qrencode, certbot, network-manager and openssl.
+Disable the stock Unbound unit. Load the reviewed local familytraffic:proxy-security image into the guest.
+Shut down the guest and make the base read-only. Point FT_TEST_BASE and FT_TEST_KEY at that image and the test private key.
+Keep both files outside the checkout. The runner needs qemu-img, qemu-system-x86_64, tar and the OpenSSH client.
+
+```bash
+python3 tests/integration/test_reinstall_vm.py
+```
+
+Each case creates a temporary overlay with 896 MiB of RAM and restricted user networking.
+A loopback-only SSH forward reaches the guest. The synthetic CA, TLS endpoints, fault injections and clock changes stay inside the guest.
+The tests substitute a prepared certificate, the preloaded image and a clock synchronization response for external bootstrap services.
+Test the live certificate and image supply paths separately before rollout.
