@@ -3,6 +3,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/reinstall_endpoints.sh"
 source "$REINSTALL_LIB/managed_compose.sh"
 source "$REINSTALL_LIB/dns_policy.sh"
 source "$REINSTALL_LIB/fail2ban_setup.sh"
+DNS_CONFIG=/etc/unbound/familytraffic.conf
 
 finish_activation() {
     case "$1" in
@@ -23,14 +24,17 @@ phase() {
 commit_generation() {
     local env_file=$DEPLOY_ROOT/.env
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
-        python3 -B - "$REINSTALL_LIB" "$env_file" <<'PY' || return 1
+        dns_match_candidate || return 1
+        python3 -B - "$REINSTALL_LIB" "$env_file" "$BACKUP/stage/unbound.conf" <<'PY' || return 1
 import sys
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from deployment_snapshot import atomic
+from deployment_snapshot import atomic, digest
 path = Path(sys.argv[2])
-lines = [line for line in path.read_text().splitlines() if not line.startswith("FT_MANAGED_DNS=")]
-atomic(path, ("\n".join(lines + ["FT_MANAGED_DNS=1"]) + "\n").encode())
+lines = [line for line in path.read_text().splitlines()
+         if not line.startswith(("FT_MANAGED_DNS=", "FT_DNS_CONFIG_SHA256="))]
+lines += ["FT_MANAGED_DNS=1", "FT_DNS_CONFIG_SHA256=" + digest(Path(sys.argv[3]))]
+atomic(path, ("\n".join(lines) + "\n").encode())
 PY
     fi
     phase committed || return 1
@@ -55,14 +59,21 @@ verify_inventory_seal() {
     (cd "$BACKUP" && sha256sum --quiet -c inventory.sha256)
 }
 
+dns_match_candidate() {
+    if ! verify_inventory_seal || ! cmp -s "$BACKUP/stage/unbound.conf" "$DNS_CONFIG"; then
+        echo 'Active DNS configuration differs from the verified candidate.' >&2
+        return 1
+    fi
+}
+
 seal_inventory() (
     cd "$BACKUP" || return 1
     local -a required=(checksum operation ufw)
     if [[ $OPERATION != fresh ]]; then required+=(image); fi
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
-        required+=(resolv-target resolv-content profiles stage/previous.nft stage/owner)
+        required+=(resolv-target resolv-content profiles stage/previous.nft stage/owner stage/unbound.conf)
         if grep -q '^opennebula:' stage/owner; then
-            required+=(stage/{guard.nft,unbound.conf,resolved.conf,resolv.conf} stage/{loc-11,net-16}-familytraffic-dns)
+            required+=(stage/{guard.nft,resolved.conf,resolv.conf} stage/{loc-11,net-16}-familytraffic-dns)
         fi
     fi
     sha256sum "${required[@]}" >inventory.sha256 && sync -f .
@@ -139,6 +150,7 @@ confirm_deployment() {
         echo '  DNS: Restore previous settings'
     elif [[ $FT_DNS_CANDIDATE == 1 ]]; then
         if [[ $SAVED_DNS == 1 || $1 == retry ]]; then dns=Keep; fi
+        dns_tool summary <<<"$DNS_SELECTION" || return 1
         echo "  DNS: $dns encrypted DNS and caching for the whole server"
         echo '       External TCP/UDP 53 is blocked for all applications.'
         echo '       Docker requires the DNS guard. It stays on during DNS outages.'
@@ -250,7 +262,9 @@ check_generation() {
         [[ ! -s $BACKUP/export-diff ]] || return 1
     fi
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        dns_match_candidate || return 1
         dns_check "$name" || return $?
+        dns_routes_ok || return $?
         if ! managed_container_dns "$name"; then
             dns_check "$name" || return $?
             return 1
@@ -277,12 +291,15 @@ check_generation() {
 }
 
 failed_deployment() {
-    local decision=1
+    local decision=1 status=0
     trap - EXIT
     echo "Activation failed at $(jq -r .phase "$BACKUP/state.json"). Backup: $BACKUP" >&2
-    if [[ -e $BACKUP/dns-started && -e $BACKUP/services-started ]]; then
-        if ! dns_lookup_ok example.org && dns_local_ok && ! dns_probe example.org; then
+    if [[ -e $BACKUP/dns-started && -e $BACKUP/services-started ]] && dns_local_ok; then
+        if ! dns_lookup_ok example.org && ! dns_probe example.org; then
             decision=2
+        else
+            dns_routes_ok || status=$?
+            if [[ $status == 2 ]]; then decision=2; fi
         fi
     fi
     settle_deployment "$decision"
@@ -320,6 +337,10 @@ resume_deployment() {
         echo 'Only explicit restoration is available at this checkpoint.' >&2
         return 1
     fi
+    if [[ $choice == retry && $FT_DNS_CANDIDATE == 1 ]]; then
+        dns_match_candidate || return 1
+        DNS_SELECTION=$(dns_tool active) || return 1
+    fi
     confirm_deployment "$choice" || return 0
     lock_deployment || return 1
     export _FT_DEPLOY_LOCK=locked
@@ -328,11 +349,15 @@ resume_deployment() {
         restore_generation
         return
     fi
+    validate_inventory || return 1
     # Failed forwarders can remain in Unbound's infrastructure cache.
     # Reset that backoff only on an explicit retry with a verified upstream.
-    if [[ $FT_DNS_CANDIDATE == 1 ]] && ! dns_lookup_ok example.org && dns_probe example.org; then
-        systemctl restart familytraffic-unbound || return 1
-        for _ in {1..5}; do dns_lookup_ok example.org && break; sleep 1; done
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        dns_match_candidate || return 1
+        if { ! dns_lookup_ok example.org || ! dns_routes_ok; } && dns_preflight "$BACKUP/stage/unbound.conf"; then
+            systemctl restart familytraffic-unbound || return 1
+            for _ in {1..5}; do dns_lookup_ok example.org && break; sleep 1; done
+        fi
     fi
     complete_deployment
 }
@@ -359,6 +384,7 @@ start_generation() {
 run_deployment() {
     local choice=$1 key inspected='' stage image owner=''
     local -A saved_ports=()
+    local -a saved_config=()
     DEPLOY_ROOT=$2
     OPERATION=$choice
     SAVED_DNS=0
@@ -383,7 +409,15 @@ run_deployment() {
         fresh) ;;
         *) return 1 ;;
     esac
-    if [[ $FT_SERVICE_MODE != vpn && ( $choice != recover || $SAVED_DNS == 1 ) ]]; then FT_DNS_CANDIDATE=1; fi
+    if [[ $FT_SERVICE_MODE != vpn && ( $choice != recover || $SAVED_DNS == 1 ) ]]; then
+        FT_DNS_CANDIDATE=1
+        if [[ $SAVED_DNS == 1 ]]; then saved_config=("$DEPLOY_ROOT/.env" "$DNS_CONFIG"); fi
+        if [[ $choice == reinstall ]]; then
+            prompt_managed_dns "${saved_config[@]}" || return 1
+        elif [[ $choice == recover ]]; then
+            DNS_SELECTION=$(dns_tool saved "${saved_config[@]}") || return 1
+        fi
+    fi
     BACKUP="/var/backups/familytraffic/$(cat /proc/sys/kernel/random/uuid)"
     if [[ $choice != fresh ]]; then
         show_configuration_summary "$FT_SERVICE_MODE" saved_ports
@@ -407,6 +441,10 @@ run_deployment() {
     if [[ $choice != fresh ]]; then print_step 1 "Backing up and checking settings" 3; fi
     install -d -m 700 /var/backups/familytraffic || return 1
     save_inventory || return 1
+    # Bind the reviewed choice to the snapshot before checking it again at activation.
+    if [[ $SAVED_DNS == 1 ]]; then
+        dns_tool saved "${saved_config[@]}" >/dev/null || return 1
+    fi
     stage=$BACKUP/stage
     if [[ $choice == fresh ]]; then echo "Backup: $BACKUP"; fi
     if [[ $choice != fresh ]]; then

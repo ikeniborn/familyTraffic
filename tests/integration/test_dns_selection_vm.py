@@ -1,0 +1,129 @@
+"""Verify encrypted routing and recovery with a separate DoT peer on a disposable guest."""
+import unittest
+
+from reinstall_guest import CAPTURE, FRESH, PROMPT, STOP, TRAFFIC, guest
+from test_opennebula_dns_vm import queries, wire_name
+
+CUSTOM = r"2\n192.0.2.2\nresolver.example\n"
+SMART = r"3\n192.0.2.2\nresolver.example\n"
+SPLIT = SMART + r"2\nprotected.example\n"
+FINGERPRINT = "sha256sum /etc/unbound/familytraffic.conf /opt/familytraffic/{.env,data/users.json}"
+PUBLIC = {"1.1.1.1", "8.8.8.8", "9.9.9.9"}
+
+
+def menu(vm, answers, status=0):
+    vm.run(PROMPT + f"""
+result=0
+menu '{answers}' || result=$?
+if test "$result" != {status}; then tail -20 /root/menu.log; exit 1; fi
+""")
+    return vm.run("cat /root/menu.log")
+
+
+def reinstall(vm, answers, status=0):
+    return menu(vm, r"2\n\n" + answers + r"yes\n", status)
+
+
+def fresh(vm, answers):
+    selection = "DNS_SELECTION=$(printf '%b' '" + answers + "' | dns_tool select)\n"
+    vm.run(FRESH.replace("run_deployment fresh", selection + "run_deployment fresh"), timeout=300)
+
+
+class ResolverChoice(unittest.TestCase):
+    def test_exclusive_dns_and_saved_choices(self):
+        with guest() as vm:
+            fresh(vm, CUSTOM)
+            vm.run(CAPTURE)
+            vm.run(TRAFFIC.replace("9443", "443"))
+            before = vm.run(FINGERPRINT)
+            log = menu(vm, r"1\nYES\n")
+            self.assertIn("DNS provider: Custom DNS servers", log)
+            self.assertNotIn("Choose DNS", log)
+            self.assertEqual(vm.run(FINGERPRINT), before)
+            log = reinstall(vm, SMART + r"\n")
+            self.assertIn("receives all external DNS queries", log)
+            self.assertNotIn("Domains and their subdomains", log)
+            smart = vm.run(FINGERPRINT)
+            self.assertNotEqual(before, smart)
+            self.assertIn("Deployment verified", reinstall(vm, r"\n"))
+            self.assertEqual(vm.run(FINGERPRINT), smart)
+            # A bad certificate must fail before applying any new settings.
+            self.assertIn("No verified reply", reinstall(vm, CUSTOM.replace("resolver", "wrong"), 1))
+            self.assertEqual(vm.run(FINGERPRINT), smart)
+            vm.run("test ! -e /opt/familytraffic/.reinstall-pending")
+            self.assertEqual({ip for ip, _ in queries(vm)}, {"192.0.2.2"})
+            self.assertEqual(int(vm.run(STOP)), 0)
+            vm.run("echo '# unexpected edit' >> /etc/unbound/familytraffic.conf")
+            changed = vm.run(FINGERPRINT)
+            for action in (r"1\nYES\n", r"2\n\n1\nYES\n"):
+                self.assertIn("do not match the resolver", menu(vm, action, 1))
+                self.assertEqual(vm.run(FINGERPRINT), changed)
+
+    def test_split_routing_and_legacy_migration(self):
+        with guest() as vm:
+            vm.run(FRESH, timeout=300)
+            # Simulate the last release's fixed pool without a policy header or digest.
+            vm.run("""sed -i '1{/^# familytraffic-dns-v1 /d;}' /etc/unbound/familytraffic.conf
+chmod 644 /etc/unbound/familytraffic.conf
+sed -i '/^FT_DNS_CONFIG_SHA256=/d' /opt/familytraffic/.env
+systemctl restart familytraffic-unbound
+: >/root/fixture/queries""")
+            vm.run(CAPTURE)
+            self.assertIn("Deployment verified", reinstall(vm, SMART + r"2\nprotected.example, example.org\n"))
+            vm.run(r"""
+test "$(stat -c %a /etc/unbound/familytraffic.conf)" = 600
+for name in protected.example www.protected.example notprotected.example protected.example.other; do
+    test "$(dig +short @127.0.0.1 "$name." A)" = 93.184.216.34
+done
+docker exec familytraffic nslookup -type=A container.protected.example | grep -q 93.184.216.34
+for type in AAAA TXT HTTPS; do
+    dig +noall +comments @127.0.0.1 "$type.protected.example." "$type" | grep -q 'status: NOERROR'
+done
+cd /root/src
+source lib/dns_policy.sh
+dns_probe example.org
+dns_probe example.com
+""")
+            records = list(queries(vm))
+            for name in ("protected.example", "www.protected.example", "container.protected.example", "example.org",
+                         "aaaa.protected.example", "txt.protected.example", "https.protected.example"):
+                peers = {ip for ip, qname in records if qname == wire_name(name)}
+                self.assertEqual(peers, {"192.0.2.2"}, name)
+            for name in ("notprotected.example", "protected.example.other", "example.com"):
+                peers = {ip for ip, qname in records if qname == wire_name(name)}
+                self.assertTrue(peers and peers <= PUBLIC, name)
+            self.assertEqual(int(vm.run(STOP)), 0)
+
+    def test_smart_outage_pending_retry_and_rollback(self):
+        with guest() as vm:
+            vm.run(FRESH, timeout=300)
+            vm.run(CAPTURE)
+            vm.run(r"""
+cd /root/src
+cp lib/deployment_transaction.sh /root/safe.sh
+sed -i '/^check_generation() {/a\    ip netns exec upstream iptables -A INPUT -d 192.0.2.2 -p tcp --dport 853 -j REJECT --reject-with tcp-reset\n    systemctl restart familytraffic-unbound' lib/deployment_transaction.sh
+""")
+            self.assertIn("Guard retained", reinstall(vm, SPLIT, 2))
+            vm.run(r"""
+cp /root/safe.sh /root/src/lib/deployment_transaction.sh
+test "$(jq -r .phase "$(cat /opt/familytraffic/.reinstall-pending)/state.json")" = pending
+nft list table inet familytraffic_dns | grep -q 'udp dport 53 drop'
+test "$(dig +short @127.0.0.1 ordinary.example A)" = 93.184.216.34
+dig +tries=1 +time=10 @127.0.0.1 missed.protected.example A | grep -q 'status: SERVFAIL'
+ip netns exec upstream iptables -D INPUT -d 192.0.2.2 -p tcp --dport 853 -j REJECT --reject-with tcp-reset
+""")
+            self.assertFalse(any(ip in PUBLIC and name.endswith(wire_name("protected.example")) for ip, name in queries(vm)))
+            self.assertIn("Deployment verified", menu(vm, r"2\nyes\n"))
+            before = vm.run(FINGERPRINT)
+            vm.run(r"""
+test ! -e /opt/familytraffic/.reinstall-pending
+test "$(dig +short @127.0.0.1 new.protected.example A)" = 93.184.216.34
+sed -i '/^check_generation() {/a\    return 1' /root/src/lib/deployment_transaction.sh
+""")
+            self.assertIn("Previous deployment restored", reinstall(vm, r"1\n", 1))
+            self.assertEqual(vm.run(FINGERPRINT), before)
+            self.assertEqual(int(vm.run(STOP)), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

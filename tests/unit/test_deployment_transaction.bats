@@ -55,3 +55,34 @@ setup() {
     [ "$status" -eq 2 ]
     [ "$(cat "$events")" = pending ]
 }
+
+@test "unavailable Smart DNS keeps the guard even if the ordinary DNS probe works" {
+    BACKUP=$BATS_TEST_TMPDIR
+    touch "$BACKUP/dns-started" "$BACKUP/services-started"
+    echo '{"phase":"applying-services"}' >"$BACKUP/state.json"
+    dns_lookup_ok() { return 0; }
+    dns_local_ok() { return 0; }
+    dns_probe() { return 0; }
+    dns_routes_ok() { return 2; }
+    run failed_deployment
+    [ "$status" -eq 2 ]
+    [ "$(cat "$events")" = pending ]
+}
+
+@test "every DNS owner seals the candidate before activation" {
+    BACKUP=$BATS_TEST_TMPDIR
+    OPERATION=fresh FT_DNS_CANDIDATE=1
+    mkdir "$BACKUP/stage"
+    touch "$BACKUP"/{checksum,operation,ufw,resolv-target,resolv-content,profiles,stage/previous.nft}
+    echo resolved >"$BACKUP/stage/owner"
+    echo original >"$BACKUP/stage/unbound.conf"
+    seal_inventory
+    verify_inventory_seal
+    echo tampered >>"$BACKUP/stage/unbound.conf"
+    run verify_inventory_seal
+    [ "$status" -ne 0 ]
+    DNS_CONFIG=$BATS_TEST_TMPDIR/live
+    cp "$BACKUP/stage/unbound.conf" "$DNS_CONFIG"
+    run dns_match_candidate
+    [ "$status" -ne 0 ]
+}

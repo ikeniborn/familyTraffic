@@ -81,7 +81,7 @@ trap 'echo "Ownership probe failed at line $LINENO: $BASH_COMMAND"' ERR
 for field in dns domain; do
     if [[ $field == dns ]]; then value=192.0.2.6; else value='~private.example'; fi
     resolvectl "$field" lab0 "$value"
-    if menu '2\n\nYES\n'; then exit 1; fi
+    if menu '2\n\n\nYES\n'; then exit 1; fi
     grep -Fq 'OpenNebula DNS conflict' /root/menu.log
     grep -Fq 'resolvectl dns' /root/menu.log
     resolvectl "$field" lab0 | grep -Fq "$value"
@@ -96,7 +96,7 @@ cp lib/deployment_transaction.sh /root/saved.sh
 trap 'cp /root/saved.sh lib/deployment_transaction.sh' EXIT
 rm -f /root/activated
 sed -i '/^check_generation() {/a\    dns_local_ok && touch /root/activated\n    return 1' lib/deployment_transaction.sh
-if menu '2\n9553\nYES\n'; then exit 1; else test $? = 1; fi
+if menu '2\n9553\n\nYES\n'; then exit 1; else test $? = 1; fi
 test -e /root/activated
 grep -q 'Previous deployment restored' /root/menu.log
 test ! -e /opt/familytraffic/.reinstall-pending
@@ -182,7 +182,7 @@ def queries(vm):
 
 
 def reinstall(vm):
-    vm.run(PROMPT + r"menu '2\n\nyeS\n'")
+    vm.run(PROMPT + r"menu '2\n\n\nyeS\n'")
     vm.run("grep -q 'Deployment verified' /root/menu.log")
 
 
@@ -280,7 +280,16 @@ PY""")
             self.assert_managed(vm, "activate")
             self.assertEqual(vm.run(USERS), users)
             self.assertEqual(vm.run(NETWORK), network)
+            before = vm.run(SNAPSHOT)
+            vm.run(PROMPT + r"""
+if menu '2\n\n3\n192.0.2.2\nresolver.example\n2\ninternal.edge-provider.example\nyes\n'; then exit 1; fi
+grep -q 'overlaps the local DNS suffix' /root/menu.log
+""")
+            self.assertEqual(vm.run(SNAPSHOT), before)
+            vm.run(PROMPT + r"menu '2\n\n3\n192.0.2.2\nresolver.example\n2\nprotected.example\nyes\n'")
+            digest = vm.run("sha256sum /etc/unbound/familytraffic.conf")
             reinstall(vm)
+            self.assertIn("DNS provider: Smart DNS", vm.run("cat /root/menu.log"))
             self.assert_managed(vm, "repeat")
             self.assertEqual(vm.run(USERS), users)
             self.assertEqual(vm.run(NETWORK), network)
@@ -307,6 +316,10 @@ PY""")
             vm.run("grep -Fxq 'domain edge-provider.example' /etc/resolv.conf")
             self.assertEqual(vm.run(HOOK_LOG).splitlines(), scripts * 2)
             self.assert_managed(vm, "refresh")
+            self.assertEqual(vm.run("sha256sum /etc/unbound/familytraffic.conf"), digest)
+            vm.run("test \"$(dig +short @127.0.0.1 after.protected.example A)\" = 93.184.216.34")
+            peers = {ip for ip, name in queries(vm) if name == wire_name("after.protected.example")}
+            self.assertEqual(peers, {"192.0.2.2"})
             self.assertEqual(vm.run(USERS), users)
             self.assertEqual(vm.run(NETWORK), network)
             self.assertEqual(int(vm.run(STOP)), 0)

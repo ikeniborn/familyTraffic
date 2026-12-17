@@ -11,10 +11,10 @@ import sys
 
 if __package__:
     from .deployment_snapshot import DNS_GUARD_FILES, DNS_OPENNEBULA_HOOKS as HOOKS
-    from .managed_dns import render_services, render_unbound, valid_domain
+    from .managed_dns import HEADER, read_config, render_services, valid_domain
 else:
     from deployment_snapshot import DNS_GUARD_FILES, DNS_OPENNEBULA_HOOKS as HOOKS
-    from managed_dns import render_services, render_unbound, valid_domain
+    from managed_dns import HEADER, read_config, render_services, valid_domain
 
 
 DROPIN = '/etc/systemd/resolved.conf.d/99-familytraffic.conf'
@@ -338,10 +338,15 @@ def check_managed(fqdn):
         require(stat.S_IMODE(trusted(path).st_mode) == mode and path.read_bytes() == content.encode(),
                 'Managed DNS configuration or provider hook changed')
     cache = Path(UNBOUND)
-    require(stat.S_IMODE(trusted(cache).st_mode) == 0o644, 'Unexpected Unbound file permissions')
-    config = cache.read_bytes()
-    require(any(config == render_unbound(local_suffix=suffix(fqdn), supports_discard_timeout=supported).encode()
-                for supported in (False, True)), 'Unexpected managed Unbound configuration')
+    mode = stat.S_IMODE(trusted(cache).st_mode)
+    config = cache.read_bytes().decode('ascii')
+    require(mode == (0o600 if config.startswith(HEADER) else 0o644), 'Unexpected Unbound file permissions')
+    try:
+        read_config(config)
+    except ValueError:
+        raise Conflict('Unexpected managed Unbound configuration') from None
+    require(f'  local-zone: "{suffix(fqdn)}." always_nxdomain\n' in config,
+            'Unexpected managed Unbound configuration')
     return files[DROPIN][0].splitlines()
 
 

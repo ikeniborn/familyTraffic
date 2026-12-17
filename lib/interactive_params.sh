@@ -67,6 +67,7 @@ PREDEFINED_DESTINATIONS=(
 # v5.1: VLESS_PORT hardcoded to 8443 (nginx architecture requirement)
 # =============================================================================
 source "$(dirname "${BASH_SOURCE[0]}")/service_modes.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/managed_dns.sh"
 
 # Print the selected answer. Only an empty line selects the default.
 prompt_yes_no() {
@@ -203,6 +204,7 @@ collect_parameters() {
 
     prompt_ssh_source || return 1
     prompt_fail2ban_allowlist || return 1
+    if [[ $FT_SERVICE_MODE != vpn ]]; then prompt_managed_dns || return 1; fi
 
     # Step 5: Confirm all parameters
     confirm_parameters || {
@@ -684,8 +686,9 @@ confirm_parameters() {
         echo "  SSH (TCP 22): any source address"
     fi
 
-    # v5.32: Display DNS configuration (3 servers)
-    if [[ -n "${DETECTED_DNS_PRIMARY}" ]]; then
+    if [[ $FT_SERVICE_MODE != vpn ]]; then
+        dns_tool summary <<<"$DNS_SELECTION" || return 1
+    elif [[ -n "${DETECTED_DNS_PRIMARY}" ]]; then
         echo ""
         echo -e "  ${YELLOW}DNS Configuration:${NC}"
         echo -e "    ${GREEN}Primary:${NC}   ${DETECTED_DNS_PRIMARY}"
