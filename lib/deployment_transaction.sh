@@ -240,7 +240,7 @@ verify_health() {
 }
 
 check_generation() {
-    local name=example.org connection peer ssh_port status
+    local name=example.org connection peer ssh_port status=0
     load_service_settings "$DEPLOY_ROOT" || return 1
     verify_selected_listeners || return 1
     if [[ -n $FT_VLESS_PUBLIC_PORT ]]; then
@@ -264,11 +264,20 @@ check_generation() {
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
         dns_match_candidate || return 1
         dns_check "$name" || return $?
+    fi
+    check_deployed_services "$name" || status=$?
+    # Service checks can take time and use cached answers. Confirm live routes last.
+    if [[ $FT_DNS_CANDIDATE == 1 && $status != 2 ]]; then
         dns_routes_ok || return $?
-        if ! managed_container_dns "$name"; then
-            dns_check "$name" || return $?
-            return 1
-        fi
+    fi
+    return "$status"
+}
+
+check_deployed_services() {
+    local name=$1
+    if [[ $FT_DNS_CANDIDATE == 1 ]] && ! managed_container_dns "$name"; then
+        dns_check "$name" || return $?
+        return 1
     fi
     verify_health || return 1
     if [[ $OPERATION == fresh ]]; then
@@ -279,7 +288,7 @@ check_generation() {
         if [[ -z ${SECURITY_WORK:-} ]]; then SECURITY_WORK=$(mktemp -d) || return 1; fi
         if ! security_verify_traffic; then
             if [[ $FT_DNS_CANDIDATE == 1 ]]; then
-                dns_check example.com || { status=$?; return "$status"; }
+                dns_check example.com || return $?
             fi
             return 1
         fi

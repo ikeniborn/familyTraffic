@@ -152,6 +152,12 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("Fastest verified reply: dns.quad9.net", log.getvalue())
         self.assertEqual(Selection().targets("example.org"), dns.TARGETS)
 
+    def test_primary_cache_hit_cannot_confirm_a_single_unavailable_group(self):
+        for policy in (Selection(), Selection("custom", SMART), Selection("smart", SMART)):
+            with self.subTest(mode=policy.mode), patch.object(dns, "probe_dot", side_effect=TimeoutError()) as probe:
+                self.assertEqual(dns.check_routes(policy), 2)
+                self.assertEqual([call.args[:2] for call in probe.call_args_list], list(policy.targets("example.org")))
+
     def test_primary_cache_hit_cannot_conceal_an_unavailable_split_group(self):
         for domain in ("protected.example", "example.org"):
             policy = Selection("smart", SMART, (domain,))

@@ -242,12 +242,13 @@ def probe_groups(policy, *, measure=True):
 
 
 def check_routes(policy):
-    if not policy.domains:
-        return 0
-    name = other_group(policy)
+    # A cached loopback answer cannot confirm that any encrypted upstream is live.
     if not probe_groups(policy, measure=False):
         print("DNS verification pending. A forwarding group is unavailable.", file=sys.stderr)
         return 2
+    if not policy.domains:
+        return 0
+    name = other_group(policy)
     try:
         with socket.create_connection(("127.0.0.1", 53), timeout=4) as conn:
             exchange(conn, name, True)

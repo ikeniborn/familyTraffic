@@ -24,9 +24,10 @@ def reinstall(vm, answers, status=0):
     return menu(vm, r"2\n\n" + answers + r"yes\n", status)
 
 
-def fresh(vm, answers):
+def fresh(vm, answers, verification="complete_deployment"):
     selection = "DNS_SELECTION=$(printf '%b' '" + answers + "' | dns_tool select)\n"
-    vm.run(FRESH.replace("run_deployment fresh", selection + "run_deployment fresh"), timeout=300)
+    script = FRESH.replace("run_deployment fresh", selection + "run_deployment fresh")
+    vm.run(script.replace("complete_deployment", verification), timeout=300)
 
 
 class ResolverChoice(unittest.TestCase):
@@ -92,6 +93,43 @@ dns_probe example.com
             for name in ("notprotected.example", "protected.example.other", "example.com"):
                 peers = {ip for ip, qname in records if qname == wire_name(name)}
                 self.assertTrue(peers and peers <= PUBLIC, name)
+            self.assertEqual(int(vm.run(STOP)), 0)
+
+    def test_cached_answers_cannot_commit_an_offline_provider(self):
+        with guest() as vm:
+            # Interrupt the provider after container startup, before the final proxy checks.
+            vm.run(r"""
+cd /root/src
+cp lib/deployment_transaction.sh /root/safe.sh
+cat > /root/offline <<'CHECK'
+dns_probe example.org || return 1
+ip netns exec upstream iptables -A INPUT -d 192.0.2.2 -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
+dns_lookup_ok example.org || return 1
+if dns_probe example.org; then return 1; else test "$?" = 2 || return 1; fi
+touch /root/cache-hit
+CHECK
+sed -i '/^    verify_health || return 1$/r /root/offline' lib/deployment_transaction.sh
+""")
+            fresh(vm, SMART + r"\n", r"""
+dns_lookup_ok example.org
+dns_lookup_ok example.com
+managed_container_dns example.org
+status=0
+complete_deployment || status=$?
+if test "$status" != 2; then echo "Offline provider returned status $status instead of 2" >&2; exit 1; fi
+test -e /root/cache-hit
+cp /root/safe.sh /root/src/lib/deployment_transaction.sh
+""")
+            vm.run(CAPTURE)
+            self.assertIn("Guard retained", menu(vm, r"2\nyes\n", 2))
+            vm.run(r"""
+test "$(jq -r .phase "$(cat /opt/familytraffic/.reinstall-pending)/state.json")" = pending
+nft list table inet familytraffic_dns | grep -q 'udp dport 53 drop'
+ip netns exec upstream iptables -D INPUT -d 192.0.2.2 -p tcp --dport 853 -j REJECT --reject-with tcp-reset
+""")
+            self.assertIn("Deployment verified", menu(vm, r"2\nyes\n"))
+            vm.run("test ! -e /opt/familytraffic/.reinstall-pending")
+            self.assertEqual({ip for ip, _ in queries(vm)}, {"192.0.2.2"})
             self.assertEqual(int(vm.run(STOP)), 0)
 
     def test_smart_outage_pending_retry_and_rollback(self):
