@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 
 setup() {
-    source lib/verification.sh
+    source "$BATS_TEST_DIRNAME/../../lib/verification.sh"
     VLESS_HOME="$BATS_TEST_TMPDIR"
     INSTALL_ROOT="$VLESS_HOME"
     mkdir "$VLESS_HOME/config"
@@ -28,6 +28,30 @@ setup() {
 # The deployment transaction tests the return code, which disables Bash errexit.
 check_fresh_install() {
     verify_installation || return 1
+}
+
+@test "standalone verification loads the saved HTTPS-only mode and disabled SOCKS ports" {
+    unset FT_SERVICE_MODE FT_SOCKS_TLS_PORT FT_SOCKS_PLAIN_PORT
+    cat >"$VLESS_HOME/.env" <<'ENV'
+FT_SERVICE_MODE=proxy
+FT_VLESS_PUBLIC_PORT=
+FT_HTTPS_PROXY_PORT=9443
+FT_SOCKS_TLS_PORT=
+FT_HTTP_PLAIN_PORT=
+FT_SOCKS_PLAIN_PORT=
+ENV
+    run verify_saved_installation
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'reached summary'* ]]
+    [ "$(cat "$calls")" = 'exec familytraffic /usr/bin/xray run -test -config /etc/xray/config.json' ]
+}
+
+@test "standalone verification rejects incomplete saved settings before Docker" {
+    echo 'FT_SERVICE_MODE=proxy' >"$VLESS_HOME/.env"
+    run verify_saved_installation
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'missing FT_VLESS_PUBLIC_PORT'* ]]
+    [ ! -e "$calls" ]
 }
 
 @test "fresh verification checks the deployed binary once without pulling another image" {

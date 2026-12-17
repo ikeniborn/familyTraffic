@@ -760,7 +760,12 @@ fi
 # Main Execution (if run directly)
 # ============================================================================
 
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    # Script is being run directly
+verify_saved_installation() {
+    source "$(dirname "${BASH_SOURCE[0]}")/service_modes.sh" || return 1
+    load_service_settings "$VLESS_HOME" || return 1
     verify_installation
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    verify_saved_installation
 fi
