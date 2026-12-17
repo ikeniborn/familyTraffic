@@ -92,3 +92,109 @@ setup() {
     confirm_parameters <<< $'not-sure\nyEs'
     confirm_parameters <<< ''
 }
+
+# Exercise the real menus and saved settings reader. Stop before taking a host lock.
+saved_dialog() {
+    local root=$BATS_TEST_TMPDIR/node
+    mkdir -p "$root/config/nginx" "$root/data"
+    touch "$root/docker-compose.yml" "$root/config/xray_config.json" "$root/config/nginx/nginx.conf" "$root/data/users.json"
+    cat >"$root/.env" <<EOF
+DOMAIN=proxy.example
+FT_SERVICE_MODE=${2:-proxy}
+FT_VLESS_PUBLIC_PORT=${3:-}
+FT_HTTPS_PROXY_PORT=${4-443}
+FT_SOCKS_TLS_PORT=${5:-}
+FT_HTTP_PLAIN_PORT=${6:-}
+FT_SOCKS_PLAIN_PORT=${7:-}
+FT_MANAGED_DNS=${8:-0}
+EOF
+    sed '$d; /^SCRIPT_DIR=/c\SCRIPT_DIR="$PWD"' install.sh >"$BATS_TEST_TMPDIR/entry.sh"
+    SHELL=/bin/bash script -qec '
+        source "$BATS_TEST_TMPDIR/entry.sh"
+        trap - EXIT
+        source lib/reinstall.sh
+        choice=$(choose_operation existing)
+        source_libraries
+        source lib/deployment_transaction.sh
+        ss() { :; }
+        current_ssh_connection() { :; }
+        lock_deployment() { echo "reached lock"; return 1; }
+        run_deployment "$choice" "$BATS_TEST_TMPDIR/node"
+    ' /dev/null <<<"$1"
+}
+
+@test "reinstall uses the fresh HTTPS field and a single readable review before cancellation" {
+    run saved_dialog $'2\n\n'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'HTTPS port [443]: '*"CONFIGURATION SUMMARY"*'HTTPS: proxy.example:443'* ]]
+    [[ "$output" == *'encrypted DNS'*'TCP/UDP 53'*'Docker'*'plaintext DNS'* ]]
+    [[ "$output" == *'Backup: /var/backups/familytraffic/'*'Type yes'*'Enter to cancel: '*'Operation cancelled'* ]]
+    [[ "$output" != *FT_* && "$output" != *'reached lock'* && "$output" != *'SOCKS5'* ]]
+    [[ "$output" != *'library modules'* && "$output" != *'Configuration confirmed'* ]]
+    [ "$(grep -c 'proxy.example:443' <<<"$output")" -eq 1 ]
+}
+
+@test "a replacement port shows the change and a mistyped confirmation keeps that choice" {
+    run saved_dialog $'2\n9443\ny\nyEs'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'HTTPS: proxy.example:9443 (was 443)'*'full word'*'Configuration confirmed'*'reached lock'* ]]
+    [ "$(grep -c 'CONFIGURATION SUMMARY' <<<"$output")" -eq 1 ]
+    [[ "$output" != *FT_* ]]
+}
+
+@test "reinstall identifies every enabled service and distinguishes existing managed DNS" {
+    run saved_dialog $'2\n\n\n\n\n\nno' both 8440 8118 1080 8119 1081 1
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'VLESS port [8440]'*'HTTPS port [8118]'*'SOCKS5 over TLS port [1080]'* ]]
+    [[ "$output" == *'Plaintext HTTP port [8119]'*'Plaintext SOCKS5 port [1081]'* ]]
+    [[ "$output" == *'VPN and proxy'*'HTTPS: proxy.example:8118'*'Keep'*'encrypted DNS'* ]]
+    [[ "$output" != *FT_* && "$output" != *'plaintext DNS'* && "$output" != *'reached lock'* ]]
+}
+
+@test "recover uses the same review without asking for ports or promising DNS changes" {
+    run saved_dialog $'1\nno'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'CONFIGURATION SUMMARY'*'HTTPS: proxy.example:443'*'DNS: Unchanged'*'Recover'* ]]
+    [[ "$output" != *'port ['* && "$output" != *'encrypted DNS'* && "$output" != *'reached lock'* ]]
+}
+
+@test "VPN-only reinstall keeps the host DNS and omits unrelated fresh fields" {
+    run saved_dialog $'2\n\nno' vpn 443 ''
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'VLESS port [443]'*'VLESS: 443'*'DNS: Unchanged'* ]]
+    [[ "$output" != *'HTTPS'* && "$output" != *'Docker subnet'* && "$output" != *'SSH ('* ]]
+}
+
+@test "the shared review keeps fresh-only settings and the default acceptance" {
+    select_service_mode <<< $'3\n\n\ny\n\nno'
+    DOMAIN=proxy.example REALITY_DEST=site.example DOCKER_SUBNET=172.20.0.0/16
+    run confirm_parameters <<< ''
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'CONFIGURATION SUMMARY'*'VPN and proxy'*'VLESS: 443 (Reality destination site.example)'* ]]
+    [[ "$output" == *'HTTPS: proxy.example:8118'*'SOCKS5 over TLS: 1080'*'Docker subnet: 172.20.0.0/16'*'Configuration confirmed'* ]]
+    [[ "$output" != *'Backup:'* ]]
+}
+
+@test "a mistyped port can be corrected in place without losing the saved default" {
+    run saved_dialog $'2\n65536\nabc\n\nno'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'65535'*'HTTPS port [443]'*'HTTPS: proxy.example:443'*'Operation cancelled'* ]]
+    [[ "$output" != *'reached lock'* ]]
+}
+
+@test "verified output shows the actual endpoint, DNS and backup without internal names" {
+    DEPLOY_ROOT=$BATS_TEST_TMPDIR/node
+    mkdir -p "$DEPLOY_ROOT" "$BACKUP"
+    echo FT_MANAGED_DNS=0 > "$DEPLOY_ROOT/.env"
+    touch "$DEPLOY_ROOT/.reinstall-pending"
+    select_service_mode <<< $'2\n9443\nno\nno'
+    DOMAIN=proxy.example
+    # Keep the checkpoint in the fixture. The command-line entry point requires a system backup.
+    phase() { python3 -c 'from lib.deployment_snapshot import checkpoint; from pathlib import Path; import sys; checkpoint(Path(sys.argv[1]), sys.argv[2])' "$BACKUP" "$1"; }
+    run commit_generation
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'Deployment verified'*'HTTPS: proxy.example:9443'*'DNS: Encrypted'*"Backup: $BACKUP"* ]]
+    [[ "$output" != *FT_* ]]
+    grep -Fxq 'FT_MANAGED_DNS=1' "$DEPLOY_ROOT/.env"
+    [ ! -e "$DEPLOY_ROOT/.reinstall-pending" ]
+}

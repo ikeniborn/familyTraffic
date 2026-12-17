@@ -20,11 +20,14 @@ choose_operation() {
     local answer
     [[ -t 0 ]] || { echo 'Existing deployment. Use an interactive terminal and docs/INSTALLER_RECOVERY.md.' >&2; return 1; }
     case "$1" in
-        existing) echo '1) Recover saved settings   2) Reinstall and select ports   3) Exit [default]' >&2 ;;
-        interrupted) echo '1) Restore previous backup   2) Retry pending verification   3) Exit [default]' >&2 ;;
+        existing)
+            printf '\nExisting installation\n  1) Recover saved settings\n  2) Reinstall and select ports\n' >&2 ;;
+        interrupted)
+            printf '\nUnfinished operation\n  1) Restore previous backup\n  2) Retry pending verification\n' >&2 ;;
         *) echo 'Conflicting legacy deployment. See docs/INSTALLER_RECOVERY.md.' >&2; return 1 ;;
     esac
-    while read -rt 90 -p '> ' answer; do
+    echo '  3) Exit' >&2
+    while read -rt 90 -p 'Choose an action [3]: ' answer; do
         case "$1/$answer" in
             existing/1) echo recover; return ;;
             existing/2) echo reinstall; return ;;
@@ -36,8 +39,6 @@ choose_operation() {
     done
     echo exit
 }
-
-ENDPOINT_KEYS=(FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTTP_PLAIN_PORT FT_SOCKS_PLAIN_PORT)
 
 preflight_ports() {
     local root=$1 key port sockets line pid owners='' ssh_info=${SSH_CONNECTION-}

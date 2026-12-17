@@ -2,16 +2,22 @@
 # Public service ports are independent of Xray's internal receiver ports.
 
 SERVICE_SETTINGS_READER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/service_settings.py"
+ENDPOINT_KEYS=(FT_VLESS_PUBLIC_PORT FT_HTTPS_PROXY_PORT FT_SOCKS_TLS_PORT FT_HTTP_PLAIN_PORT FT_SOCKS_PLAIN_PORT)
+
+valid_public_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
+}
 
 validate_service_settings() {
     local mode=${FT_SERVICE_MODE-} vpn=${FT_VLESS_PUBLIC_PORT-}
     local https=${FT_HTTPS_PROXY_PORT-} socks=${FT_SOCKS_TLS_PORT-}
     local http=${FT_HTTP_PLAIN_PORT-} plain_socks=${FT_SOCKS_PLAIN_PORT-}
     local -A used=()
-    local port
-    for port in "$vpn" "$https" "$socks" "$http" "$plain_socks"; do
+    local key port
+    for key in "${ENDPOINT_KEYS[@]}"; do
+        port=${!key-}
         [[ -n $port ]] || continue
-        if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+        if ! valid_public_port "$port"; then
             echo "Invalid public TCP port: $port" >&2
             return 1
         fi

@@ -1487,7 +1487,9 @@ deploy_containers() {
 # Returns: 0 on success, 1 on failure
 # =============================================================================
 install_cli_tools() {
-    echo -e "${CYAN}[14/14] Installing CLI tools...${NC}"
+    if [[ ${OPERATION:-fresh} == fresh ]]; then
+        echo -e "${CYAN}[14/14] Installing CLI tools...${NC}"
+    fi
 
     # Get the project root (assuming script is in lib/ subdirectory)
     local project_root="$(cd "${SCRIPT_DIR_LIB}/.." && pwd)"
@@ -1542,7 +1544,6 @@ install_cli_tools() {
             return 1
         }
 
-        echo "  ✓ familytraffic-external-proxy installed"
     else
         echo -e "${YELLOW}  ⚠ familytraffic-external-proxy script not found: $external_proxy_cli_source${NC}"
         echo "  ℹ familytraffic-external-proxy installation skipped (v5.23 feature)"
@@ -1563,7 +1564,6 @@ install_cli_tools() {
             echo -e "${RED}Failed to create familytraffic-mtproxy symlink${NC}" >&2
             return 1
         }
-        echo "  ✓ familytraffic-mtproxy installed"
     else
         echo -e "${YELLOW}  ⚠ familytraffic-mtproxy script not found: $mtproxy_cli_source${NC}"
     fi
@@ -1586,10 +1586,6 @@ install_cli_tools() {
         "security_tests.sh"
     )
 
-    echo "  📁 Copying ALL library modules from ${project_root}/lib/..."
-    local copied_count=0
-    local skipped_count=0
-
     install -m 644 "$project_root/lib/landing_config.py" "${INSTALL_ROOT}/lib/landing_config.py" || return 1
     install -m 644 "$project_root/lib/service_settings.py" "${INSTALL_ROOT}/lib/service_settings.py" || return 1
     # Copy all *.sh files from lib/
@@ -1601,8 +1597,6 @@ install_cli_tools() {
         for excluded in "${exclude_modules[@]}"; do
             if [[ "$module" == "$excluded" ]]; then
                 should_exclude=true
-                echo "  ⊘ Skipped ${module} (installation-only)"
-                ((skipped_count++))
                 break
             fi
         done
@@ -1632,24 +1626,14 @@ install_cli_tools() {
                     echo -e "${RED}Failed to set permissions on ${module}${NC}" >&2
                     return 1
                 }
-                echo "  ✓ Copied ${module} (executable: 755)"
             else
                 chmod 644 "${INSTALL_ROOT}/lib/${module}" || {
                     echo -e "${RED}Failed to set permissions on ${module}${NC}" >&2
                     return 1
                 }
-                echo "  ✓ Copied ${module} (sourced: 644)"
             fi
-
-            ((copied_count++))
         fi
     done
-
-    echo "  📊 Summary: ${copied_count} modules copied, ${skipped_count} skipped"
-
-    echo "  ✓ CLI scripts installed in ${SCRIPTS_DIR}"
-    echo "  ✓ Symlinks created in /usr/local/bin and /usr/local/sbin"
-    echo "  ✓ Commands available: familytraffic, familytraffic-external-proxy, familytraffic-mtproxy"
 
     echo -e "${GREEN}✓ CLI tools installed${NC}"
     return 0
