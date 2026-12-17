@@ -75,11 +75,12 @@ print_message() {
 # Arguments:
 #   $1 - Current step number
 #   $2 - Step description
+#   $3 - Optional total for a shorter operation
 ################################################################################
 print_step() {
     local step="$1"
     local description="$2"
-    print_message "${COLOR_CYAN}" "\n[${step}/${TOTAL_STEPS}] ${description}..."
+    print_message "${COLOR_CYAN}" "\n[${step}/${3:-$TOTAL_STEPS}] ${description}..."
 }
 
 ################################################################################
@@ -212,8 +213,6 @@ source_libraries() {
             export LOG_DIR="${LOGS_DIR}"
         fi
     done
-
-    print_success "All library modules loaded successfully"
 }
 
 ################################################################################
@@ -250,15 +249,13 @@ main() {
     print_banner
 
     unset FT_DNS_CANDIDATE FT_MANAGED_DNS BACKUP
-    # Step 1: Root privilege check (before sourcing modules)
-    print_step 1 "Checking root privileges"
+    # Check privileges before either installer path loads modules.
     check_root
-    print_success "Running with root privileges"
     check_fresh_installation
 
-    # Source all library modules
-    print_message "${COLOR_BLUE}" "\nLoading installation modules..."
+    print_step 1 "Loading installation modules"
     source_libraries
+    print_success "Installation modules loaded"
 
     # Step 2: Detect operating system
     print_step 2 "Detecting operating system"

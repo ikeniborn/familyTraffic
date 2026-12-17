@@ -70,7 +70,7 @@ dns_match_owner() {
 }
 
 dns_prepare() {
-    local stage=$1 owner sockets
+    local stage=$1 owner sockets package_output
     local -a options=()
     owner=$(dns_owner) || return 1
     if [[ -e $stage/owner || -L $stage/owner || $stage == "${BACKUP:-}/stage" ]]; then
@@ -95,7 +95,12 @@ dns_prepare() {
             return 1
         fi
     fi
-    install_dns_dependencies "${owner%%:*}" || return 1
+    echo 'Checking DNS packages and configuration...'
+    # Keep warnings on stderr visible and replay package progress on failure.
+    if ! package_output=$(install_dns_dependencies "${owner%%:*}"); then
+        printf '%s\n' "$package_output" >&2
+        return 1
+    fi
     [[ -s /etc/ssl/certs/ca-certificates.crt ]] || return 1
     if [[ $owner == opennebula:* ]]; then
         python3 -B "$DNS_LIB/opennebula_dns.py" render "${owner#*:}" "$stage" || return 1

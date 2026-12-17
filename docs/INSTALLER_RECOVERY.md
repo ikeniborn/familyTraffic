@@ -18,10 +18,20 @@ sudo bash install.sh
 | 1 — Recover saved settings | Reconcile the saved mode, ports and DNS policy. If `FT_MANAGED_DNS` is missing or `0`, host DNS stays unchanged. |
 | 2 — Reinstall and select ports | Enter a new TCP port for each enabled service or press Enter to keep its value. Proxy and combined modes enable managed DNS even when ports stay unchanged. |
 
-To convert an unmanaged HTTPS proxy on port 443, choose **2** and press Enter at the port prompt to retain 443.
-The installer keeps the saved accounts. If the menu offers **Restore previous backup**, follow [Interrupted operations](#interrupted-operations) instead.
+If the menu offers **Restore previous backup**, follow [Interrupted operations](#interrupted-operations) instead.
 
-Review the proposed endpoints, interruption warning and backup location.
+To enable managed DNS on an existing HTTPS proxy and keep port 443, follow these steps.
+
+1. At **Choose an action [3]**, type **2**. Enter alone exits.
+2. At **HTTPS port [443]**, press Enter. To change the port, enter a number from 1 to 65535.
+3. Check **CONFIGURATION SUMMARY**. Review the endpoint, DNS policy, possible interruption and backup location.
+4. At **Reinstall?**, type **yes** and press Enter. Enter alone cancels the operation.
+5. Wait for **Deployment verified**. Check the final endpoint and keep the backup path.
+
+Fresh setup and reinstall use the same service names and summary format. Reinstall keeps the saved accounts and asks only about enabled ports.
+An invalid number repeats the port prompt in a terminal. Reserved, duplicate or busy ports still stop the operation before activation.
+If you change port 443 to 9443, the review shows `HTTPS: proxy.example:9443 (was 443)`.
+
 For recovery, reinstall, restoration and retry, type the full word `yes` in any letter case.
 A single `y` or a typo repeats the question. Press Enter or type `no` to cancel.
 During fresh setup, ordinary yes/no prompts also accept `y` and `n` in either case. Enter selects the displayed default.

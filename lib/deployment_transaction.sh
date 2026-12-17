@@ -35,8 +35,10 @@ PY
     fi
     phase committed || return 1
     rm -f "$DEPLOY_ROOT/.reinstall-pending" || return 1
-    echo "Deployment verified. Backup: $BACKUP"
-    show_selection
+    echo 'Deployment verified.'
+    show_selected_services "$FT_SERVICE_MODE"
+    if [[ $FT_DNS_CANDIDATE == 1 ]]; then echo '  DNS: Encrypted and cached'; fi
+    echo "  Backup: $BACKUP"
 }
 
 retain_pending() {
@@ -124,30 +126,41 @@ restore_generation() {
     echo 'Previous deployment restored.' >&2
 }
 
-show_selection() {
-    local key
-    echo "Mode: $FT_SERVICE_MODE"
-    for key in "${ENDPOINT_KEYS[@]}"; do
-        [[ -z ${!key} ]] || echo "$key=${!key}"
-    done
-}
-
 confirm_deployment() {
-    local answer
-    echo "Operation: $1. Services may be interrupted. Backup: $BACKUP"
-    if [[ $FT_DNS_CANDIDATE == 1 ]]; then
-        echo 'System-wide Unbound cache and encrypted DNS. Blocks external TCP/UDP 53 for all host applications.'
-        echo 'Docker startup will require the DNS guard. Upstream loss keeps protection pending verification.'
-        if [[ $SAVED_DNS == 0 ]]; then echo 'Rollback may restore plaintext DNS.'; fi
+    local answer action dns=Enable
+    case "$1" in
+        reinstall) action='Reinstall' ;;
+        recover) action='Recover saved settings' ;;
+        retry) action='Retry verification' ;;
+        restore) action='Restore previous backup' ;;
+        *) return 1 ;;
+    esac
+    if [[ $1 == restore ]]; then
+        echo '  DNS: Restore previous settings'
+    elif [[ $FT_DNS_CANDIDATE == 1 ]]; then
+        if [[ $SAVED_DNS == 1 || $1 == retry ]]; then dns=Keep; fi
+        echo "  DNS: $dns encrypted DNS and caching for the whole server"
+        echo '       External TCP/UDP 53 is blocked for all applications.'
+        echo '       Docker requires the DNS guard. It stays on during DNS outages.'
     else
-        echo 'Preserve the previous host DNS policy.'
+        echo '  DNS: Unchanged'
     fi
-    echo 'Local failure triggers rollback. Type YES in any case to continue, or press Enter to cancel.'
-    while read -rt 90 answer; do
+    echo "  Backup: $BACKUP"
+    echo
+    if [[ $1 == restore ]]; then
+        echo 'Services may be interrupted during restoration.'
+    else
+        echo 'Services may be interrupted. Local failures trigger rollback.'
+    fi
+    if [[ $FT_DNS_CANDIDATE == 1 && $SAVED_DNS == 0 ]]; then
+        echo 'Restoring the backup may re-enable plaintext DNS.'
+    fi
+    echo
+    while read -rt 90 -p "$action? Type yes (any case) or press Enter to cancel: " answer; do
         case ${answer,,} in
             yes) return 0 ;;
             n|no|'') break ;;
-            *) echo 'Type the full word YES to continue, or NO to cancel.' >&2 ;;
+            *) echo 'Type the full word yes (any case) or no to cancel.' >&2 ;;
         esac
     done
     echo 'Operation cancelled. No changes applied.' >&2
@@ -345,6 +358,7 @@ start_generation() {
 
 run_deployment() {
     local choice=$1 key inspected='' stage image owner=''
+    local -A saved_ports=()
     DEPLOY_ROOT=$2
     OPERATION=$choice
     SAVED_DNS=0
@@ -356,11 +370,13 @@ run_deployment() {
             load_service_settings "$DEPLOY_ROOT" || return 1
             SAVED_DNS=$FT_MANAGED_DNS
             DOMAIN=$(sed -n 's/^DOMAIN=//p' "$DEPLOY_ROOT/.env")
-            echo "Saved settings (managed DNS: $SAVED_DNS)"
-            show_selection
             if [[ $choice == reinstall ]]; then
+                show_parameter_heading
+                echo 'Enter a new port or press Enter to keep the current value.'
                 for key in "${ENDPOINT_KEYS[@]}"; do
-                    [[ -z ${!key} ]] || prompt_service_port "$key" "$key" "${!key}" || return 0
+                    [[ -n ${!key} ]] || continue
+                    saved_ports[$key]=${!key}
+                    prompt_service_port "$key" "${saved_ports[$key]}" || return 0
                 done
             fi
             preflight_ports "$DEPLOY_ROOT" || return 1 ;;
@@ -370,9 +386,9 @@ run_deployment() {
     if [[ $FT_SERVICE_MODE != vpn && ( $choice != recover || $SAVED_DNS == 1 ) ]]; then FT_DNS_CANDIDATE=1; fi
     BACKUP="/var/backups/familytraffic/$(cat /proc/sys/kernel/random/uuid)"
     if [[ $choice != fresh ]]; then
-        echo 'Selected settings'
-        show_selection
+        show_configuration_summary "$FT_SERVICE_MODE" saved_ports
         confirm_deployment "$choice" || return 0
+        print_success "Configuration confirmed"
     fi
     lock_deployment || return 1
     export _FT_DEPLOY_LOCK=locked
@@ -388,10 +404,11 @@ run_deployment() {
         [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
     fi
     [[ ! -L /var/backups/familytraffic ]] || return 1
+    if [[ $choice != fresh ]]; then print_step 1 "Backing up and checking settings" 3; fi
     install -d -m 700 /var/backups/familytraffic || return 1
     save_inventory || return 1
     stage=$BACKUP/stage
-    echo "Backup: $BACKUP"
+    if [[ $choice == fresh ]]; then echo "Backup: $BACKUP"; fi
     if [[ $choice != fresh ]]; then
         echo "$image" >"$BACKUP/image" || return 1
         stage_endpoints "$DEPLOY_ROOT" "$stage" || return 1
@@ -411,6 +428,7 @@ run_deployment() {
     fi
     trap 'if [[ -f $DEPLOY_ROOT/.reinstall-pending && $(<"$DEPLOY_ROOT/.reinstall-pending") == "$BACKUP" ]]; then failed_deployment || exit $?; fi' EXIT
     trap 'exit 1' INT TERM HUP
+    if [[ $choice != fresh ]]; then print_step 2 "Applying settings" 3; fi
     dns_with_context_lock "$owner" start_generation || return 1
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then
         dns_local_ok || return 1
@@ -422,5 +440,6 @@ run_deployment() {
     apply_endpoints "$DEPLOY_ROOT" "$stage" || return 1
     install_cli_tools || return 1
     phase verifying || return 1
+    print_step 3 "Verifying services" 3
     complete_deployment
 }

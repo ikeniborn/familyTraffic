@@ -254,6 +254,21 @@ seal_fixture() {
     [ "$(cat "$BACKUP/stage/owner")" = opennebula:node.sub.edge.example ]
 }
 
+@test "DNS setup hides routine package output but preserves warnings and failure details" {
+    prepare_fixture
+    install_dns_dependencies() {
+        echo 'package progress'
+        echo 'package warning' >&2
+        return "$result"
+    }
+    result=0 run dns_prepare "$BACKUP/stage"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'package warning'* && "$output" != *'package progress'* ]]
+    result=1 run dns_prepare "$BACKUP/stage"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *'package warning'* && "$output" == *'package progress'* ]]
+}
+
 @test "validated provider staging isolates the cache and seals owner and executable hook bytes" {
     seal_fixture
     local stage=$BACKUP/stage
