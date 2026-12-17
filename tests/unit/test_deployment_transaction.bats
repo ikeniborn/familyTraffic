@@ -86,6 +86,21 @@ setup() {
     [ "$status" -eq 1 ]
 }
 
+@test "a missing combined-mode listener cannot bypass the last DNS check" {
+    DEPLOY_ROOT=$BATS_TEST_TMPDIR OPERATION=fresh FT_DNS_CANDIDATE=1 FT_VLESS_PUBLIC_PORT=8447
+    load_service_settings() { :; }
+    current_ssh_connection() { :; }
+    dns_match_candidate() { :; }
+    dns_check() { :; }
+    verify_selected_listeners() { return 1; }
+    dns_routes_ok() { return 2; }
+    run check_generation
+    [ "$status" -eq 2 ]
+    dns_routes_ok() { return 0; }
+    run check_generation
+    [ "$status" -eq 1 ]
+}
+
 @test "every DNS owner seals the candidate before activation" {
     BACKUP=$BATS_TEST_TMPDIR
     OPERATION=fresh FT_DNS_CANDIDATE=1
