@@ -49,8 +49,9 @@ After a port change, update client profiles from the regenerated exports. An exi
 ### Xray verification on a fresh install
 
 The installer checks the mounted configuration with the Xray binary inside the running `familytraffic` container.
-This check needs no separate image. If the check fails, the installer stops verification and reports the failure without printing raw Xray output.
-For a local failure, check the rollback result and backup path before retrying. If verification is pending, follow [Interrupted operations](#interrupted-operations).
+This check needs no separate image. The installer reports a rejection without printing raw Xray output.
+If Xray fails while a required DNS group is unavailable, proxy and combined installations keep the guard and backup.
+Follow [Interrupted operations](#interrupted-operations). If Xray still fails after DNS recovers, the retry rolls back and returns failure.
 
 ## Managed DNS and interrupted work
 
@@ -103,7 +104,7 @@ Keep local names private. The installer rejects rules that overlap the OpenNebul
 5. After activation, [verify DNS and proxy access](#verify-dns-and-proxy-access). Test a supported site and an unrelated site from the intended client.
    Check for the expected DNS answers and authenticated traffic. Confirm access again after the next scheduled network refresh or reboot.
 6. If a group becomes unavailable during verification, keep the guard and follow [Interrupted operations](#interrupted-operations).
-   After a verified change, use **Reinstall** to choose a different provider. A local activation error restores the previous snapshot automatically.
+   With healthy DNS, a local activation error triggers automatic rollback. After a verified change, use **Reinstall** to choose a different provider.
 
 The root-only `/etc/unbound/familytraffic.conf` contains the selection and rendered zones.
 The installer seals the staged file with the backup and records its SHA-256 digest in `FT_DNS_CONFIG_SHA256` after verification.

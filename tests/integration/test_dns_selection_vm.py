@@ -7,6 +7,7 @@ from test_opennebula_dns_vm import queries, wire_name
 CUSTOM = r"2\n192.0.2.2\nyes\nresolver.example\n"
 SMART = r"3\n192.0.2.2\nyes\nresolver.example\n"
 SPLIT = SMART + r"2\nprotected.example\n"
+SPLIT_PAIR = r"3\n192.0.2.2\n192.0.2.8\nresolver.example\nresolver.example\n2\nprotected.example\n"
 FINGERPRINT = "sha256sum /etc/unbound/familytraffic.conf /opt/familytraffic/{.env,data/users.json}"
 PUBLIC = {"1.1.1.1", "8.8.8.8", "9.9.9.9"}
 
@@ -24,17 +25,16 @@ def reinstall(vm, answers, status=0):
     return menu(vm, r"2\n\n" + answers + r"yes\n", status)
 
 
-def fresh(vm, answers, verification="complete_deployment"):
+def fresh(vm, answers, verification="complete_deployment", *, setup=FRESH):
     selection = "DNS_SELECTION=$(printf '%b' '" + answers + "' | dns_tool select)\n"
-    script = FRESH.replace("run_deployment fresh", selection + "run_deployment fresh")
+    script = setup.replace("run_deployment fresh", selection + "run_deployment fresh")
     vm.run(script.replace("complete_deployment", verification), timeout=300)
 
 
 class ResolverChoice(unittest.TestCase):
     def test_smart_dns_keeps_serving_uncached_names_when_either_server_fails(self):
         with guest() as vm:
-            pair = r"3\n192.0.2.2\n192.0.2.8\nresolver.example\nresolver.example\n2\nprotected.example\n"
-            fresh(vm, pair)
+            fresh(vm, SPLIT_PAIR)
             vm.run(CAPTURE)
             for offline, online in (("192.0.2.2", "192.0.2.8"), ("192.0.2.8", "192.0.2.2")):
                 name = f"via-{online[-1]}.protected.example"
@@ -50,6 +50,34 @@ ip netns exec upstream iptables -D {rule}
                 self.assertEqual({ip for ip, qname in queries(vm) if qname == wire_name(name)}, {online})
             self.assertFalse(any(ip in PUBLIC and name.endswith(wire_name("protected.example")) for ip, name in queries(vm)))
             self.assertEqual(int(vm.run(STOP)), 0)
+
+    def test_combined_xray_failure_waits_for_smart_dns_before_rollback(self):
+        with guest() as vm:
+            combined = FRESH.replace("FT_SERVICE_MODE=proxy", "FT_SERVICE_MODE=both")
+            combined = combined.replace("FT_VLESS_PUBLIC_PORT=''", "FT_VLESS_PUBLIC_PORT=8447")
+            rule = "INPUT -d 192.0.2.0/24 -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
+            fresh(vm, SPLIT_PAIR, f"""
+verify_health
+dns_routes_ok
+ip netns exec upstream iptables -I {rule}
+dns_local_ok
+dns_probe example.org
+config=/opt/familytraffic/config/xray_config.json
+jq '.outbounds[0].protocol = "invalid-fixture-protocol"' "$config" >/root/invalid.json
+cat /root/invalid.json >"$config"
+result=0
+complete_deployment || result=$?
+test "$result" = 2
+test "$(jq -r .phase "$(cat /opt/familytraffic/.reinstall-pending)/state.json")" = pending
+dns_local_ok
+""", setup=combined)
+            self.assertIn("Guard retained", menu(vm, r"2\nyes\n", 2))
+            vm.run(f"ip netns exec upstream iptables -D {rule}")
+            log = menu(vm, r"2\nyes\n", 1)
+            self.assertIn("Xray configuration validation failed in the familytraffic container", log)
+            self.assertIn("Previous deployment restored", log)
+            self.assertNotIn("invalid-fixture-protocol", log)
+            vm.run("test ! -e /opt/familytraffic/.reinstall-pending")
 
     def test_exclusive_dns_and_saved_choices(self):
         with guest() as vm:

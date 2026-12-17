@@ -242,13 +242,6 @@ verify_health() {
 check_generation() {
     local name=example.org connection peer ssh_port status=0
     load_service_settings "$DEPLOY_ROOT" || return 1
-    verify_selected_listeners || return 1
-    if [[ -n $FT_VLESS_PUBLIC_PORT ]]; then
-        docker exec familytraffic /usr/bin/xray run -test -config /etc/xray/config.json >/dev/null 2>&1 || return 1
-        docker exec familytraffic nginx -t >/dev/null 2>&1 || return 1
-        ss -H -ltn 'sport = :8443' | grep -q . || return 1
-        LC_ALL=C ufw status | grep -Eq "^$FT_VLESS_PUBLIC_PORT/tcp +ALLOW" || return 1
-    fi
     connection=$(current_ssh_connection) || return 1
     if [[ -n $connection ]]; then
         peer=${connection%% *}
@@ -266,7 +259,7 @@ check_generation() {
         dns_check "$name" || return $?
     fi
     check_deployed_services "$name" || status=$?
-    # Service checks can take time and use cached answers. Confirm live routes last.
+    # An upstream outage must keep the guard even if a service check failed.
     if [[ $FT_DNS_CANDIDATE == 1 && $status != 2 ]]; then
         dns_routes_ok || return $?
     fi
@@ -275,6 +268,16 @@ check_generation() {
 
 check_deployed_services() {
     local name=$1
+    verify_selected_listeners || return 1
+    if [[ -n $FT_VLESS_PUBLIC_PORT ]]; then
+        # Fresh installations validate Xray in verify_installation below.
+        if [[ $OPERATION != fresh ]]; then
+            docker exec familytraffic /usr/bin/xray run -test -config /etc/xray/config.json >/dev/null 2>&1 || return 1
+        fi
+        docker exec familytraffic nginx -t >/dev/null 2>&1 || return 1
+        ss -H -ltn 'sport = :8443' | grep -q . || return 1
+        LC_ALL=C ufw status | grep -Eq "^$FT_VLESS_PUBLIC_PORT/tcp +ALLOW" || return 1
+    fi
     if [[ $FT_DNS_CANDIDATE == 1 ]] && ! managed_container_dns "$name"; then
         dns_check "$name" || return $?
         return 1
