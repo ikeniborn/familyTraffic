@@ -48,13 +48,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/proxy_security.sh"
 # ============================================================================
 
 VLESS_HOME="/opt/familytraffic"
-# INSTALL_ROOT and XRAY_IMAGE are set as readonly in orchestrator.sh (loaded before verification.sh)
-# Only set them if not already defined (standalone execution mode)
+# The orchestrator defines INSTALL_ROOT as read-only.
 if [[ -z "${INSTALL_ROOT:-}" ]]; then
     INSTALL_ROOT="/opt/familytraffic"
-fi
-if [[ -z "${XRAY_IMAGE:-}" ]]; then
-    XRAY_IMAGE="teddysun/xray:24.11.30"
 fi
 VERIFICATION_PASSED=true
 VERIFICATION_ERRORS=()
@@ -95,8 +91,7 @@ verify_installation() {
     verify_file_permissions
     verify_containers
     verify_network_mode
-    verify_xray_config
-    test_xray_config
+    verify_xray_config || return 1
     validate_mandatory_tls
     verify_ufw_rules
     verify_container_internet
@@ -380,16 +375,12 @@ verify_xray_config() {
 
     log_success "Xray configuration JSON syntax is valid"
 
-    # Validate with xray -test
-    if docker exec familytraffic xray -test -config=/etc/xray/config.json &>/dev/null; then
-        log_success "Xray configuration validation passed (xray -test)"
-    else
-        log_error "Xray configuration validation failed (xray -test)"
-        # Show detailed error
-        local error_output=$(docker exec familytraffic xray -test -config=/etc/xray/config.json 2>&1 || true)
-        echo "    Error details:"
-        echo "$error_output" | sed 's/^/    /'
+    # Test the deployed binary and its mounted configuration. Errors may include secrets.
+    if ! docker exec familytraffic /usr/bin/xray run -test -config /etc/xray/config.json >/dev/null 2>&1; then
+        log_error "Xray configuration validation failed in the familytraffic container"
+        return 1
     fi
+    log_success "Xray configuration validation passed in the familytraffic container"
 
     if [[ ${FT_SERVICE_MODE:-both} == proxy ]]; then
         if jq -e 'any(.inbounds[]; .protocol == "vless")' "$config_file" >/dev/null; then
@@ -406,6 +397,7 @@ verify_xray_config() {
         log_success "Inbound protocol: vless"
     else
         log_error "Inbound protocol is '$protocol' (expected 'vless')"
+        return 1
     fi
 
     local security=$(jq -r '.inbounds[0].streamSettings.security' "$config_file" 2>/dev/null || echo "")
@@ -413,6 +405,7 @@ verify_xray_config() {
         log_success "Stream security: reality"
     else
         log_error "Stream security is '$security' (expected 'reality')"
+        return 1
     fi
 
     local private_key=$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' "$config_file" 2>/dev/null || echo "")
@@ -420,6 +413,7 @@ verify_xray_config() {
         log_success "Reality private key is configured"
     else
         log_error "Reality private key is missing or null"
+        return 1
     fi
 
     local dest=$(jq -r '.inbounds[0].streamSettings.realitySettings.dest' "$config_file" 2>/dev/null || echo "")
@@ -427,6 +421,7 @@ verify_xray_config() {
         log_success "Reality destination: $dest"
     else
         log_error "Reality destination is missing or null"
+        return 1
     fi
 
     echo ""
@@ -738,56 +733,6 @@ validate_mandatory_tls() {
 }
 
 # ============================================================================
-# FUNCTION: test_xray_config
-# ============================================================================
-# Description: Test Xray configuration for syntax and validity
-# Uses: xray run -test command
-# Returns: 0 if valid, 1 if test fails
-# Related: TASK-2.5 (v3.3 Config Test)
-# ============================================================================
-test_xray_config() {
-    echo ""
-    log_info "Verification 5.5/10: Testing Xray configuration..."
-
-    local config_file="${INSTALL_ROOT}/config/xray_config.json"
-
-    # Check 1: JSON syntax validation
-    log_info "  [1/2] Validating JSON syntax..."
-    if ! jq empty "$config_file" 2>/dev/null; then
-        log_error "    ✗ Invalid JSON syntax in $config_file"
-        log_error "    Run: jq . $config_file"
-        return 1
-    fi
-    log_success "    ✓ JSON syntax valid"
-
-    # Check 2: Xray test mode
-    log_info "  [2/2] Running Xray configuration test..."
-
-    # Prepare volume mounts for test
-    # Mount config file directly (xray_config.json -> /etc/xray/config.json)
-    local volume_args="-v ${INSTALL_ROOT}/config/xray_config.json:/etc/xray/config.json:ro"
-
-    # Add certificate volume if public proxy enabled
-    if [[ "${ENABLE_PUBLIC_PROXY:-false}" == "true" ]]; then
-        volume_args="$volume_args -v /etc/letsencrypt:/certs:ro"
-    fi
-
-    # Run xray test
-    local test_output
-    if test_output=$(docker run --rm $volume_args "${XRAY_IMAGE}" xray run -test -c /etc/xray/config.json 2>&1); then
-        log_success "    ✓ Xray configuration test passed"
-        return 0
-    else
-        log_error "    ✗ Xray configuration test failed"
-        log_error "Test output:"
-        echo "$test_output" | while IFS= read -r line; do
-            log_error "    $line"
-        done
-        return 1
-    fi
-}
-
-# ============================================================================
 # Export Functions
 # ============================================================================
 
@@ -805,7 +750,6 @@ if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
     export -f verify_port_listening
     export -f display_verification_summary
     export -f validate_mandatory_tls
-    export -f test_xray_config
     export -f log_info
     export -f log_success
     export -f log_warning

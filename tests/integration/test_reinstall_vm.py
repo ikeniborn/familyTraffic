@@ -6,6 +6,27 @@ from reinstall_guest import (CAPTURE, CHANGE, FRESH, PROMPT, STOP, failed_boot,
 
 
 class GuestAcceptance(unittest.TestCase):
+    def test_invalid_xray_configuration_rolls_back_fresh_install(self):
+        with guest() as vm:
+            # Keep the running process healthy and the JSON valid. Only Xray can reject the protocol.
+            invalid = r"""
+config=/opt/familytraffic/config/xray_config.json
+jq '.outbounds[0].protocol = "invalid-fixture-protocol"' "$config" >/root/invalid.json
+cat /root/invalid.json >"$config"
+result=0
+complete_deployment 2>&1 || result=$?
+test "$result" = 1
+"""
+            log = vm.run(FRESH.replace("complete_deployment", invalid), timeout=300)
+            self.assertIn("Xray configuration validation failed in the familytraffic container", log)
+            self.assertNotIn("invalid-fixture-protocol", log)
+            self.assertNotIn("Deployment verified", log)
+            vm.run("""
+test ! -e /opt/familytraffic/.reinstall-pending
+test -z "$(docker ps -aq --filter 'name=^/familytraffic$')"
+jq -e '.phase == "restored"' /var/backups/familytraffic/*/state.json
+""")
+
     def test_fresh_dns_rollback(self):
         with guest() as vm:
             profile = r"""
