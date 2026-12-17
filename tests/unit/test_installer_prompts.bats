@@ -108,6 +108,8 @@ FT_HTTP_PLAIN_PORT=${6:-}
 FT_SOCKS_PLAIN_PORT=${7:-}
 FT_MANAGED_DNS=${8:-0}
 EOF
+    python3 -B lib/managed_dns.py render >"$root/unbound.conf"
+    chmod 644 "$root/unbound.conf"
     sed '$d; /^SCRIPT_DIR=/c\SCRIPT_DIR="$PWD"' install.sh >"$BATS_TEST_TMPDIR/entry.sh"
     SHELL=/bin/bash script -qec '
         source "$BATS_TEST_TMPDIR/entry.sh"
@@ -116,6 +118,7 @@ EOF
         choice=$(choose_operation existing)
         source_libraries
         source lib/deployment_transaction.sh
+        DNS_CONFIG="$BATS_TEST_TMPDIR/node/unbound.conf"
         ss() { :; }
         current_ssh_connection() { :; }
         lock_deployment() { echo "reached lock"; return 1; }
@@ -124,7 +127,7 @@ EOF
 }
 
 @test "reinstall uses the fresh HTTPS field and a single readable review before cancellation" {
-    run saved_dialog $'2\n\n'
+    run saved_dialog $'2\n\n\n'
     [ "$status" -eq 0 ]
     [[ "$output" == *'HTTPS port [443]: '*"CONFIGURATION SUMMARY"*'HTTPS: proxy.example:443'* ]]
     [[ "$output" == *'encrypted DNS'*'TCP/UDP 53'*'Docker'*'plaintext DNS'* ]]
@@ -135,7 +138,7 @@ EOF
 }
 
 @test "a replacement port shows the change and a mistyped confirmation keeps that choice" {
-    run saved_dialog $'2\n9443\ny\nyEs'
+    run saved_dialog $'2\n9443\n\ny\nyEs'
     [ "$status" -eq 1 ]
     [[ "$output" == *'HTTPS: proxy.example:9443 (was 443)'*'full word'*'Configuration confirmed'*'reached lock'* ]]
     [ "$(grep -c 'CONFIGURATION SUMMARY' <<<"$output")" -eq 1 ]
@@ -143,7 +146,7 @@ EOF
 }
 
 @test "reinstall identifies every enabled service and distinguishes existing managed DNS" {
-    run saved_dialog $'2\n\n\n\n\n\nno' both 8440 8118 1080 8119 1081 1
+    run saved_dialog $'2\n\n\n\n\n\n\nno' both 8440 8118 1080 8119 1081 1
     [ "$status" -eq 0 ]
     [[ "$output" == *'VLESS port [8440]'*'HTTPS port [8118]'*'SOCKS5 over TLS port [1080]'* ]]
     [[ "$output" == *'Plaintext HTTP port [8119]'*'Plaintext SOCKS5 port [1081]'* ]]
@@ -176,7 +179,7 @@ EOF
 }
 
 @test "a mistyped port can be corrected in place without losing the saved default" {
-    run saved_dialog $'2\n65536\nabc\n\nno'
+    run saved_dialog $'2\n65536\nabc\n\n\nno'
     [ "$status" -eq 0 ]
     [[ "$output" == *'65535'*'HTTPS port [443]'*'HTTPS: proxy.example:443'*'Operation cancelled'* ]]
     [[ "$output" != *'reached lock'* ]]
@@ -186,6 +189,11 @@ EOF
     DEPLOY_ROOT=$BATS_TEST_TMPDIR/node
     mkdir -p "$DEPLOY_ROOT" "$BACKUP"
     echo FT_MANAGED_DNS=0 > "$DEPLOY_ROOT/.env"
+    mkdir "$BACKUP/stage"
+    DNS_CONFIG=$DEPLOY_ROOT/unbound.conf
+    python3 -B lib/managed_dns.py render > "$DNS_CONFIG"
+    cp "$DNS_CONFIG" "$BACKUP/stage/unbound.conf"
+    (cd "$BACKUP" && sha256sum stage/unbound.conf >inventory.sha256)
     touch "$DEPLOY_ROOT/.reinstall-pending"
     select_service_mode <<< $'2\n9443\nno\nno'
     DOMAIN=proxy.example
@@ -196,5 +204,62 @@ EOF
     [[ "$output" == *'Deployment verified'*'HTTPS: proxy.example:9443'*'DNS: Encrypted'*"Backup: $BACKUP"* ]]
     [[ "$output" != *FT_* ]]
     grep -Fxq 'FT_MANAGED_DNS=1' "$DEPLOY_ROOT/.env"
+    grep -Fxq "FT_DNS_CONFIG_SHA256=$(sha256sum "$DNS_CONFIG" | cut -d' ' -f1)" "$DEPLOY_ROOT/.env"
     [ ! -e "$DEPLOY_ROOT/.reinstall-pending" ]
+}
+
+@test "Smart DNS automatic shows the whole-server scope and never asks for sites" {
+    run saved_dialog $'2\n\n3\n192.0.2.2\nresolver.example\n\nno'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'DNS Configuration'*'Custom DNS servers'*'Smart DNS'*'Domain routing'* ]]
+    [[ "$output" == *'DNS provider: Smart DNS'*'receives all external DNS queries'*'Operation cancelled'* ]]
+    [[ "$output" != *'Domains and their subdomains'* && "$output" != *'reached lock'* && "$output" != *FT_* ]]
+}
+
+@test "manual Smart DNS retries invalid fields in place and summarizes the split" {
+    run saved_dialog $'2\n\n4\n3\nlocalhost\n192.0.2.2\n1.2.3.4\ndns.example\n4\n2\n*.example\nShop.Example, app.example\nyeS'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'numeric IPv4'*'DNS name'*'Choose 1 or 2'*'wildcard'* ]]
+    [[ "$output" == *'192.0.2.2 (dns.example)'*'shop.example, app.example'*'Other domains'*'reached lock'* ]]
+}
+
+@test "custom DNS accepts several authenticated endpoints" {
+    run saved_dialog $'2\n\n2\n192.0.2.2, 2001:db8::1\none.example\ntwo.example\nno'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'DNS provider: Custom DNS servers'*'192.0.2.2 (one.example)'*'2001:db8::1 (two.example)'* ]]
+    [[ "$output" != *'Domain routing'* && "$output" != *'reached lock'* ]]
+}
+
+@test "fresh proxy and combined setup ask once and do not show loopback as a provider" {
+    for mode in proxy both; do
+        run env FT_SERVICE_MODE="$mode" FT_DNS_CANDIDATE=1 SHELL=/bin/bash script -qec '
+            source lib/interactive_params.sh
+            FT_VLESS_PUBLIC_PORT=443 FT_HTTPS_PROXY_PORT=8118 FT_SOCKS_TLS_PORT="" FT_HTTP_PLAIN_PORT="" FT_SOCKS_PLAIN_PORT=""
+            select_destination_site() { detect_optimal_dns site.example; prompt_dns_selection; }
+            select_docker_subnet() { DOCKER_SUBNET=172.20.0.0/16; }
+            prompt_ssh_source() { SSH_ALLOW_FROM=""; }
+            prompt_fail2ban_allowlist() { :; }
+            collect_parameters
+        ' /dev/null <<< $'3\n192.0.2.2\nresolver.example\n\n'
+        [ "$status" -eq 0 ]
+        [[ "$output" == *'DNS Configuration'*'CONFIGURATION SUMMARY'*'DNS provider: Smart DNS'*'Configuration confirmed'* ]]
+        [[ "$output" != *'127.0.0.1'* && "$output" != *'Tertiary:'* ]]
+        [ "$(grep -c 'Choose DNS' <<<"$output")" -eq 1 ]
+    done
+}
+
+@test "unattended fresh input keeps Automatic without consuming a confirmation" {
+    {
+        prompt_managed_dns
+        read -r answer
+        [ "$answer" = no ]
+    } <<< no
+    [[ $(dns_tool summary <<<"$DNS_SELECTION") == *'Automatic'* ]]
+}
+
+@test "smart routing with a shared pool address repeats without collecting sites" {
+    run saved_dialog $'2\n\n3\n1.1.1.1\ncloudflare-dns.com\n2\n1\nno'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'separate Smart DNS address'*'DNS provider: Automatic'*'Operation cancelled'* ]]
+    [[ "$output" != *'Domains and their subdomains'* && "$output" != *'reached lock'* ]]
 }

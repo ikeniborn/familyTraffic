@@ -16,7 +16,7 @@ sudo bash install.sh
 |---|---|
 | Enter, 3 or timeout | Exit without applying a change. |
 | 1 — Recover saved settings | Reconcile the saved mode, ports and DNS policy. If `FT_MANAGED_DNS` is missing or `0`, host DNS stays unchanged. |
-| 2 — Reinstall and select ports | Enter a new TCP port for each enabled service or press Enter to keep its value. Proxy and combined modes enable managed DNS even when ports stay unchanged. |
+| 2 — Reinstall (ports and proxy DNS) | Review the enabled ports. In proxy and combined modes, choose encrypted DNS even if the ports stay unchanged. |
 
 If the menu offers **Restore previous backup**, follow [Interrupted operations](#interrupted-operations) instead.
 
@@ -24,11 +24,12 @@ To enable managed DNS on an existing HTTPS proxy and keep port 443, follow these
 
 1. At **Choose an action [3]**, type **2**. Enter alone exits.
 2. At **HTTPS port [443]**, press Enter. To change the port, enter a number from 1 to 65535.
-3. Check **CONFIGURATION SUMMARY**. Review the endpoint, DNS policy, possible interruption and backup location.
-4. At **Reinstall?**, type **yes** and press Enter. Enter alone cancels the operation.
-5. Wait for **Deployment verified**. Check the final endpoint and keep the backup path.
+3. At **Choose DNS**, press Enter to keep the current selection. The initial default is **Automatic**.
+4. Check **CONFIGURATION SUMMARY**. Review the endpoint, DNS policy, possible interruption and backup location.
+5. At **Reinstall?**, type **yes** and press Enter. Enter alone cancels the operation.
+6. Wait for **Deployment verified**. Check the final endpoint and keep the backup path.
 
-Fresh setup and reinstall use the same service names and summary format. Reinstall keeps the saved accounts and asks only about enabled ports.
+Fresh setup and reinstall use the same service names and summary format. Reinstall keeps the saved accounts and skips disabled ports.
 An invalid number repeats the port prompt in a terminal. Reserved, duplicate or busy ports still stop the operation before activation.
 If you change port 443 to 9443, the review shows `HTTPS: proxy.example:9443 (was 443)`.
 
@@ -49,9 +50,52 @@ After a port change, update client profiles from the regenerated exports. An exi
 
 Fresh proxy and combined installs use a shared Unbound cache. VPN-only setup keeps the host DNS policy.
 A successful managed installation records `FT_MANAGED_DNS=1` in the deployment's `.env`.
-The host and host-network container use loopback. Unbound authenticates Cloudflare, Google and Quad9 using DNS over TLS on TCP 853.
+The host and host-network container use loopback. Unbound authenticates upstream servers using DNS over TLS on TCP 853.
 Check time synchronization, the system CA store, TCP 853 access, and available RAM first.
-The installer refuses unsupported resolver owners, conflicting listeners, split DNS or incompatible firewall management.
+The installer refuses unsupported resolver owners, conflicting listeners, pre-existing private DNS routes or incompatible firewall management.
+
+### Choose DNS for the whole server
+
+In the terminal, select a provider before confirming proxy or combined setup.
+The choice affects every application using the shared resolver, including the VPN in combined mode.
+It cannot fix a TCP timeout between a client and the proxy address.
+
+| Choice | Where the resolver sends external queries |
+|---|---|
+| 1 — Automatic | Use the existing encrypted pool of Cloudflare, Google and Quad9. The installer reports the quickest authenticated reply during setup. [Unbound adapts to response times and timeouts](https://unbound.docs.nlnetlabs.nl/en/latest/reference/history/info-timeout-server-selection.html) during use. |
+| 2 — Custom DNS servers | Use only the servers you specify. |
+| 3 — Smart DNS, then 1 — Automatic | The provider receives **all external queries** from the shared resolver and applies its own catalog. Press Enter for this routing choice. No site list is required. |
+| 3 — Smart DNS, then 2 — Custom | Send the listed domains and their subdomains only to Smart DNS. Use the ordinary encrypted pool for other names. |
+
+For either custom servers or Smart DNS, enter one to three distinct server IP addresses, separated by commas.
+Enter the TLS certificate name from the provider for each address. Use a numeric IPv4 or IPv6 address and a DNS name.
+URLs, plaintext DNS and certificates that fail authentication cannot supply a working endpoint.
+Choose independent endpoints if redundancy is required. A single address has no standby.
+
+For custom routing, use a separate Smart DNS address. Enter domain names such as `example.org, example.net`.
+Include a separate domain if a site needs assets or aliases elsewhere. A rule for `example.org` covers `www.example.org` and excludes `notexample.org`.
+Use ASCII or Punycode. Omit schemes, paths and wildcards. The provider must support the requested destination.
+Keep local names private. The installer rejects rules that overlap the OpenNebula guest suffix.
+[Forwarding zones](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#forward-zone-options) disable fallback to a broader zone on failure.
+
+### Apply and recover a provider change
+
+1. Keep a second SSH session open. Check the current resolver owner, outbound TCP 853 and the selected servers' TLS names.
+2. Select **Reinstall** to edit the provider. Press Enter at the DNS menu to retain the entire saved choice, including domains.
+   **Recover saved settings** skips DNS entry. Unattended fresh input retains Automatic. VPN-only setup keeps its existing DNS wizard.
+3. Review the whole-server scope and the backup path. Expect a service restart. Confirm only the intended change.
+4. Before activation, at least one authenticated server must respond in each required group. A failure at this point leaves the active DNS settings intact.
+   In custom routing, an authenticated negative response at a domain apex can confirm that the group answers. It does not prove that the site works.
+5. After activation, [verify DNS and proxy access](#verify-dns-and-proxy-access). Test a supported site and an unrelated site from the intended client.
+   Check for the expected DNS answers and authenticated traffic. Confirm access again after the next scheduled network refresh or reboot.
+6. If a group becomes unavailable during verification, keep the guard and follow [Interrupted operations](#interrupted-operations).
+   After a verified change, use **Reinstall** to choose a different provider. A local activation error restores the previous snapshot automatically.
+
+The root-only `/etc/unbound/familytraffic.conf` contains the selection and rendered zones.
+The installer seals the staged file with the backup and records its SHA-256 digest in `FT_DNS_CONFIG_SHA256` after verification.
+Earlier managed deployments without a digest must match the original generated configuration to receive Automatic.
+If the files disagree, stop and compare the saved deployment with the last verified backup.
+Keep the guard, settings and backup together. Do not remove the marker or edit the generated zones to bypass this check.
 
 ### OpenNebula guests
 
@@ -381,7 +425,11 @@ Each guest uses 896 MiB of RAM.
 
 ```bash
 python3 tests/integration/test_reinstall_vm.py
+python3 -B tests/integration/test_dns_selection_vm.py -v
 ```
+
+The DNS selection suite uses a fourth, isolated DNS over TLS peer. It checks private routing by destination and query name,
+certificate failures, legacy migration, saved choices, outage recovery, configuration drift and rollback.
 
 ### OpenNebula test guest
 
@@ -398,7 +446,7 @@ Prepare a separate Ubuntu 24.04 amd64 base. Install `genisoimage` on the runner.
 python3 -B tests/integration/test_opennebula_dns_vm.py -v
 ```
 
-The five provider cases exercise fresh proxy and combined installs, conversion and repeat on port 443, reboot, context refresh, refusals and rollback.
+The five provider cases exercise fresh proxy and combined installs, conversion and repeat on port 443, Smart DNS routing, reboot, context refresh, refusals and rollback.
 They check package state, local names, shared cache hits, delayed replies, failover, outage retry and explicit restoration after reboot.
 Managed capture windows require encrypted traffic and zero external port 53 packets. Ordinary guest regressions cover VPN-only setup, legacy recovery and DNS rollback.
 

@@ -381,6 +381,18 @@ class OwnerTest(unittest.TestCase):
         self.files['/etc/unbound/familytraffic.conf'] = managed_dns.render_unbound(local_suffix='edge.example')
         self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
 
+    def test_smart_dns_must_remain_private_and_keep_the_exact_provider_suffix(self):
+        self.install_managed()
+        name = '/etc/unbound/familytraffic.conf'
+        policy = managed_dns.Selection("smart", (("192.0.2.2", "resolver.example"),), ("app.example",))
+        self.files[name] = managed_dns.render_unbound(selection=policy, local_suffix='edge.example')
+        self.check_refusal('1')
+        self.metadata[name] = {'st_mode': stat.S_IFREG | 0o600}
+        self.assertEqual(dns.owner(True), 'opennebula:node.edge.example')
+        for suffix in ('other.example', None):
+            self.files[name] = managed_dns.render_unbound(selection=policy, local_suffix=suffix)
+            self.check_refusal('1')
+
     def test_restoring_owner_allows_only_the_retained_boot_guard(self):
         self.files.update({name: data for name, data in BOOT_FILES.items() if not name.endswith('unbound.service')})
         self.directories.update(str(p) for name in self.files for p in Path(name).parents)

@@ -248,7 +248,7 @@ main() {
     # Display welcome banner
     print_banner
 
-    unset FT_DNS_CANDIDATE FT_MANAGED_DNS BACKUP
+    unset FT_DNS_CANDIDATE FT_MANAGED_DNS BACKUP DNS_SELECTION
     # Check privileges before either installer path loads modules.
     check_root
     check_fresh_installation

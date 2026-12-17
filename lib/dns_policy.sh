@@ -269,14 +269,10 @@ render_dns_guard_unit() {
 dns_activate() {
     local stage=$1 backup=$2 owner
     owner=$(cat "$stage/owner") || return 1
-    if [[ $owner == opennebula:* && ${SAVED_DNS:-0} == 1 ]]; then
-        # Discovery verified the boot files. Only Unbound's discard-timeout support can change.
-        if ! cmp -s "$stage/unbound.conf" /etc/unbound/familytraffic.conf; then
-            dns_install_atomic 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
-        fi
-    else
+    dns_install_atomic 600 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
+    # Reuse the verified provider boot files while replacing only the resolver policy.
+    if [[ $owner != opennebula:* || ${SAVED_DNS:-0} != 1 ]]; then
         install -m 600 "$stage/guard.nft" /etc/familytraffic-dns.nft || return 1
-        install -m 644 "$stage/unbound.conf" /etc/unbound/familytraffic.conf || return 1
         render_dns_guard_unit "$owner" >/etc/systemd/system/familytraffic-dns-guard.service || return 1
         python3 -B "$DNS_LIB/managed_dns.py" service unbound-unit >/etc/systemd/system/familytraffic-unbound.service || return 1
         install -d /etc/systemd/system/docker.service.d || return 1

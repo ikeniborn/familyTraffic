@@ -1,8 +1,27 @@
 #!/usr/bin/env bash
 DNS_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DNS_SELECTION=${DNS_SELECTION-'["automatic",[],[]]'}
+
+dns_tool() {
+    python3 -B "$DNS_LIB/managed_dns.py" "$@"
+}
+
+prompt_managed_dns() {
+    # Unattended fresh provisioning must not consume an existing confirmation.
+    if [[ ! -t 0 && $# == 0 ]]; then return 0; fi
+    DNS_SELECTION=$(dns_tool select "$@")
+}
 
 dns_probe() {
-    python3 "$DNS_LIB/managed_dns.py" probe "$1"
+    dns_tool probe "$1"
+}
+
+dns_preflight() {
+    dns_tool preflight "$1"
+}
+
+dns_routes_ok() {
+    dns_tool routes
 }
 
 dns_opennebula_present() {
@@ -109,7 +128,7 @@ dns_prepare() {
         options+=(ipv6)
     fi
     if unbound-checkconf -o discard-timeout /dev/null >/dev/null 2>&1; then options+=(discard-timeout); fi
-    python3 "$DNS_LIB/managed_dns.py" render "${options[@]}" >"$stage/unbound.conf" || return 1
+    (umask 077; dns_tool stage "${options[@]}" <<<"$DNS_SELECTION" >"$stage/unbound.conf") || return 1
     unbound-checkconf "$stage/unbound.conf" || return 1
-    dns_probe example.org
+    dns_preflight "$stage/unbound.conf"
 }

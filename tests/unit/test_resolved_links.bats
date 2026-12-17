@@ -83,7 +83,7 @@ setup() {
     systemctl() { [[ ${!#} == familytraffic-unbound ]]; }
     install_dns_dependencies() { return 0; }
     ip() { echo 'inet6 ::1/128 scope host'; }
-    dns_probe() { return 0; }
+    dns_preflight() { [[ $1 == "$stage/unbound.conf" && -s $1 ]]; }
     unbound-checkconf() {
         if [[ $1 == -o ]]; then
             [[ "$*" == '-o discard-timeout /dev/null' && $supported == 1 ]]

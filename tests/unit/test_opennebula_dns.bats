@@ -223,7 +223,7 @@ prepare_fixture() {
     ip() { echo 'inet6 ::1/128 scope host'; }
     unbound-checkconf() { [[ $1 == -o || -s $1 ]]; }
     install_dns_dependencies() { echo "$1" >"$BACKUP/package-owner"; }
-    dns_probe() { [[ $1 == example.org ]]; }
+    dns_preflight() { [[ $1 == "$BACKUP/stage/unbound.conf" && -s $1 ]]; }
     export SAVED_DNS=1
     systemctl() { [[ ${!#} == familytraffic-unbound ]]; }
     save_inventory
