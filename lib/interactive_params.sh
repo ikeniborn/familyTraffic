@@ -83,10 +83,26 @@ prompt_yes_no() {
     return 1
 }
 
+declare -gA SERVICE_PORT_LABELS=(
+    [FT_VLESS_PUBLIC_PORT]=VLESS
+    [FT_HTTPS_PROXY_PORT]=HTTPS
+    [FT_SOCKS_TLS_PORT]='SOCKS5 over TLS'
+    [FT_HTTP_PLAIN_PORT]='Plaintext HTTP'
+    [FT_SOCKS_PLAIN_PORT]='Plaintext SOCKS5'
+)
+
 prompt_service_port() {
-    local name=$1 label=$2 default_port=$3 answer
-    read -rp "$label port [$default_port]: " answer || return 1
-    printf -v "$name" '%s' "${answer:-$default_port}"
+    local name=$1 default_port=$2 answer
+    while read -rp "${SERVICE_PORT_LABELS[$name]} port [$default_port]: " answer; do
+        answer=${answer:-$default_port}
+        if valid_public_port "$answer"; then
+            printf -v "$name" '%s' "$answer"
+            return
+        fi
+        echo 'Enter a TCP port from 1 to 65535 without leading zeros.' >&2
+        [[ -t 0 ]] || return 1
+    done
+    return 1
 }
 
 select_service_mode() {
@@ -105,21 +121,21 @@ select_service_mode() {
     FT_HTTP_PLAIN_PORT='' FT_SOCKS_PLAIN_PORT=''
     ENABLE_PROXY=false ENABLE_PUBLIC_PROXY=false ENABLE_PROXY_TLS=false PROXY_NOTLS_ENABLED=false
     if [[ $FT_SERVICE_MODE != proxy ]]; then
-        prompt_service_port FT_VLESS_PUBLIC_PORT VLESS 443 || return 1
+        prompt_service_port FT_VLESS_PUBLIC_PORT 443 || return 1
     fi
     if [[ $FT_SERVICE_MODE != vpn ]]; then
         ENABLE_PROXY=true ENABLE_PUBLIC_PROXY=true ENABLE_PROXY_TLS=true
-        prompt_service_port FT_HTTPS_PROXY_PORT HTTPS "$default_https" || return 1
+        prompt_service_port FT_HTTPS_PROXY_PORT "$default_https" || return 1
         answer=$(prompt_yes_no 'Enable SOCKS5 over TLS?' no) || return 1
         if [[ $answer == yes ]]; then
-            prompt_service_port FT_SOCKS_TLS_PORT SOCKS5S 1080 || return 1
+            prompt_service_port FT_SOCKS_TLS_PORT 1080 || return 1
         fi
         answer=$(prompt_yes_no 'Also enable plaintext proxy ports (credentials travel in cleartext)?' no) || return 1
         if [[ $answer == yes ]]; then
             PROXY_NOTLS_ENABLED=true
-            prompt_service_port FT_HTTP_PLAIN_PORT HTTP 8119 || return 1
+            prompt_service_port FT_HTTP_PLAIN_PORT 8119 || return 1
             if [[ -n $FT_SOCKS_TLS_PORT ]]; then
-                prompt_service_port FT_SOCKS_PLAIN_PORT SOCKS5 1081 || return 1
+                prompt_service_port FT_SOCKS_PLAIN_PORT 1081 || return 1
             fi
         fi
     fi
@@ -156,12 +172,16 @@ check_selected_ports() {
     done
 }
 
-collect_parameters() {
+show_parameter_heading() {
     echo ""
     echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BLUE}║         INTERACTIVE PARAMETER COLLECTION                    ║${NC}"
+    echo -e "${BLUE}║                    SERVICE SETTINGS                          ║${NC}"
     echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
     echo ""
+}
+
+collect_parameters() {
+    show_parameter_heading
     echo -e "${CYAN}This wizard will guide you through configuration.${NC}"
     echo -e "${CYAN}Press Ctrl+C at any time to cancel.${NC}"
     echo ""
@@ -619,13 +639,32 @@ select_proxy_enable() {
     return 0
 }
 
-# =============================================================================
-# FUNCTION: confirm_parameters
-# =============================================================================
-# Description: Display all collected parameters and ask for confirmation
-# Returns: 0 if confirmed, 1 if user wants to reconfigure
-# =============================================================================
-confirm_parameters() {
+# Pass the saved port map only when reviewing changes to an existing deployment.
+show_selected_services() {
+    local key value services
+    if (( $# > 1 )); then local -n previous=$2; fi
+    case "$1" in
+        vpn) services=VPN ;;
+        proxy) services=Proxy ;;
+        both) services='VPN and proxy' ;;
+    esac
+    printf '  Selected services: %s\n' "$services"
+    for key in "${ENDPOINT_KEYS[@]}"; do
+        value=${!key}
+        [[ -n $value ]] || continue
+        if [[ $key == FT_HTTPS_PROXY_PORT && ${DOMAIN:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+$ ]]; then
+            value="$DOMAIN:$value"
+        elif [[ $key == FT_VLESS_PUBLIC_PORT && -n ${REALITY_DEST:-} ]]; then
+            value+=" (Reality destination $REALITY_DEST)"
+        fi
+        if (( $# > 1 )) && [[ -n ${previous[$key]-} && ${previous[$key]} != "${!key}" ]]; then
+            value+=" (was ${previous[$key]})"
+        fi
+        printf '  %s: %s\n' "${SERVICE_PORT_LABELS[$key]}" "$value"
+    done
+}
+
+show_configuration_summary() {
     echo ""
     echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${BLUE}║            CONFIGURATION SUMMARY                             ║${NC}"
@@ -633,12 +672,11 @@ confirm_parameters() {
     echo ""
     echo -e "${CYAN}Please review your configuration:${NC}"
     echo ""
-    echo "  Selected services: $FT_SERVICE_MODE"
-    [[ -z $FT_VLESS_PUBLIC_PORT ]] || echo "  VLESS: $FT_VLESS_PUBLIC_PORT (Reality destination $REALITY_DEST)"
-    [[ -z $FT_HTTPS_PROXY_PORT ]] || echo "  HTTPS: $DOMAIN:$FT_HTTPS_PROXY_PORT"
-    [[ -z $FT_SOCKS_TLS_PORT ]] || echo "  SOCKS5 over TLS: $FT_SOCKS_TLS_PORT"
-    [[ -z $FT_HTTP_PLAIN_PORT ]] || echo "  Plaintext HTTP: $FT_HTTP_PLAIN_PORT"
-    [[ -z $FT_SOCKS_PLAIN_PORT ]] || echo "  Plaintext SOCKS5: $FT_SOCKS_PLAIN_PORT"
+    show_selected_services "$@"
+}
+
+confirm_parameters() {
+    show_configuration_summary "$FT_SERVICE_MODE"
     echo "  Docker subnet: $DOCKER_SUBNET"
     if [[ -n ${SSH_ALLOW_FROM:-} ]]; then
         echo "  Trusted firewall source (all inbound host ports and protocols): $SSH_ALLOW_FROM"

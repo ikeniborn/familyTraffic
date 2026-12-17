@@ -123,6 +123,25 @@ setup() {
     [ "$status" -eq 0 ]
 }
 
+@test "reinstall reports CLI completion without a fresh step number or per-file messages" {
+    run bash -c '
+        set -euo pipefail
+        source lib/orchestrator.sh
+        OPERATION=reinstall
+        # Bind the real installer to a temporary root and skip host symlinks.
+        export -f install_cli_tools
+        export SCRIPT_DIR_LIB OPERATION GREEN CYAN NC
+        mkdir -p "$1/lib" "$1/scripts"
+        env INSTALL_ROOT="$1" SCRIPTS_DIR="$1/scripts" bash -eu -c '\''ln() { :; }; install_cli_tools || exit 1'\''
+    ' _ "$BATS_TEST_TMPDIR"
+    [ "$status" -eq 0 ]
+    [ -x "$BATS_TEST_TMPDIR/scripts/familytraffic" ]
+    [ -f "$BATS_TEST_TMPDIR/lib/service_modes.sh" ]
+    [ ! -e "$BATS_TEST_TMPDIR/lib/interactive_params.sh" ]
+    [[ "$output" == *'CLI tools installed'* ]]
+    [[ "$output" != *'14/14'* && "$output" != *'Copied '* && "$output" != *'Skipped '* ]]
+}
+
 @test "private in-place writes restrict new and legacy files before copying secrets" {
     source "$PROJECT_ROOT/lib/common.sh"
     umask 022
