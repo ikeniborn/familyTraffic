@@ -1,4 +1,4 @@
-read = ["familyTraffic", "minipc", "devops"]
+read = ["familyTraffic", "minipc", "devops", "outbound-proxy"]
 write = ["familyTraffic", "minipc", "devops"]
 primary = "familyTraffic"
 
