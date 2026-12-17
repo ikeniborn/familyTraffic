@@ -21,7 +21,7 @@ choose_operation() {
     [[ -t 0 ]] || { echo 'Existing deployment. Use an interactive terminal and docs/INSTALLER_RECOVERY.md.' >&2; return 1; }
     case "$1" in
         existing)
-            printf '\nExisting installation\n  1) Recover saved settings\n  2) Reinstall and select ports\n' >&2 ;;
+            printf '\nExisting installation\n  1) Recover saved settings\n  2) Reinstall (ports and proxy DNS)\n' >&2 ;;
         interrupted)
             printf '\nUnfinished operation\n  1) Restore previous backup\n  2) Retry pending verification\n' >&2 ;;
         *) echo 'Conflicting legacy deployment. See docs/INSTALLER_RECOVERY.md.' >&2; return 1 ;;

@@ -24,7 +24,7 @@ if [ ! -e server.crt ]; then
     fi
     openssl req -x509 -newkey rsa:2048 -nodes -days 14 -keyout ca.key -out ca.crt -subj /CN=isolated-ca 2>/dev/null
     openssl req -new -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj /CN=proxy.example 2>/dev/null
-    echo 'subjectAltName=DNS:proxy.example,DNS:example.org,DNS:example.com,DNS:cloudflare-dns.com,DNS:dns.google,DNS:dns.quad9.net' >san
+    echo 'subjectAltName=DNS:proxy.example,DNS:resolver.example,DNS:example.org,DNS:example.com,DNS:cloudflare-dns.com,DNS:dns.google,DNS:dns.quad9.net' >san
     openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 10 -extfile san
     cp ca.crt /usr/local/share/ca-certificates/guest.crt
     update-ca-certificates >/dev/null
@@ -327,7 +327,7 @@ grep -q 'interactive terminal' /root/rejected
 ! grep -q 'To retry installation' /root/rejected
 menu '3\n'
 menu '\n'
-menu '2\n9443\nno\n'
+menu '2\n9443\n\nno\n'
 menu '2\n22\n' && exit 1
 grep -q 'Reserved port' /root/menu.log
 cd /opt/familytraffic
@@ -337,7 +337,7 @@ CHANGE = r"""
 cd /opt/familytraffic
 sha256sum data/users.json >/root/users
 cd /root/src
-menu '2\n9443\nYES\n'
+menu '2\n9443\n\nYES\n'
 grep -q 'Deployment verified' /root/menu.log
 cd /opt/familytraffic
 sha256sum -c /root/users
@@ -353,7 +353,7 @@ ROLLBACK = r"""
 cp lib/deployment_transaction.sh /root/saved.sh
 trap 'cp /root/saved.sh /root/src/lib/deployment_transaction.sh' EXIT
 sed -i '/^check_generation() {/a\    return 1' lib/deployment_transaction.sh
-if menu '2\n8449\nYES\n'; then exit 1; fi
+if menu '2\n8449\n\nYES\n'; then exit 1; fi
 grep -q 'Previous deployment restored' /root/menu.log
 cd /opt/familytraffic
 sha256sum -c /root/active
@@ -556,7 +556,7 @@ cp lib/deployment_transaction.sh /root/safe.sh
 trap 'cp /root/safe.sh lib/deployment_transaction.sh' EXIT
 sha256sum /opt/familytraffic/{.env,data/users.json,config/xray_config.json,config/nginx/nginx.conf} >/root/digest
 sed -i '/^    deployment_snapshot unchanged/i\    printf x >> "$BACKUP/manifest.json"' lib/deployment_transaction.sh
-if menu '2\n9553\nYES\n'; then exit 1; fi
+if menu '2\n9553\n\nYES\n'; then exit 1; fi
 grep -q 'Manifest checksum mismatch' /root/menu.log
 sha256sum -c /root/digest
 test ! -e /opt/familytraffic/.reinstall-pending
@@ -568,7 +568,7 @@ for point in dns services; do
     else
         sed -i '/^    apply_endpoints .*|| return 1/a\    kill -TERM "$$"' lib/deployment_transaction.sh
     fi
-    if menu '2\n9553\nYES\n'; then exit 1; fi
+    if menu '2\n9553\n\nYES\n'; then exit 1; fi
     grep -q 'Previous deployment restored' /root/menu.log
     sha256sum -c /root/digest
     test ! -e /opt/familytraffic/.reinstall-pending
@@ -577,7 +577,7 @@ done
 cp /root/safe.sh lib/deployment_transaction.sh
 sed -i '/^        dns_activate .*|| return 1/a\        return 1' lib/deployment_transaction.sh
 sed -i '/^restore_generation() {/a\    return 1' lib/deployment_transaction.sh
-if menu '2\n9553\nYES\n'; then exit 1; else test $? -eq 2; fi
+if menu '2\n9553\n\nYES\n'; then exit 1; else test $? -eq 2; fi
 test -e /opt/familytraffic/.reinstall-pending
 nft list table inet familytraffic_dns | grep -q 'udp dport 53 drop'
 cp /root/safe.sh lib/deployment_transaction.sh
@@ -594,7 +594,7 @@ def legacy_case():
         vm.run(FRESH.replace("FT_SOCKS_TLS_PORT=''", "FT_SOCKS_TLS_PORT=1080"), timeout=300)
         vm.run(PROMPT + r"""
 cd /opt/familytraffic
-sed -i -E '/^FT_(SERVICE_MODE|.*_PORT|MANAGED_DNS)=/d' .env
+sed -i -E '/^FT_(SERVICE_MODE|.*_PORT|MANAGED_DNS|DNS_CONFIG_SHA256)=/d' .env
 sha256sum data/users.json /etc/resolv.conf /etc/familytraffic-dns.nft >/root/legacy
 cd /root/src
 menu '1\nYES\n'

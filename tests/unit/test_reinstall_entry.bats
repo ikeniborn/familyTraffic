@@ -42,6 +42,27 @@ setup() {
     [[ "$output" == *FT_MANAGED_DNS* ]]
     [ "$(cat "$root/.env")" = FT_MANAGED_DNS=yes ]
 }
+@test "DNS fingerprints require managed DNS and cannot conflict or contain arbitrary values" {
+    cat > "$root/.env" <<'EOF'
+FT_SERVICE_MODE=proxy
+FT_VLESS_PUBLIC_PORT=
+FT_HTTPS_PROXY_PORT=443
+FT_SOCKS_TLS_PORT=
+FT_HTTP_PLAIN_PORT=
+FT_SOCKS_PLAIN_PORT=
+EOF
+    printf 'FT_DNS_CONFIG_SHA256=%064d\n' 0 >>"$root/.env"
+    run load_service_settings "$root"
+    [ "$status" -ne 0 ]
+    echo FT_MANAGED_DNS=1 >>"$root/.env"
+    load_service_settings "$root"
+    echo FT_DNS_CONFIG_SHA256=invalid >>"$root/.env"
+    run load_service_settings "$root"
+    [ "$status" -ne 0 ]
+    sed -i '/^FT_DNS_CONFIG_SHA256=0/d' "$root/.env"
+    run load_service_settings "$root"
+    [ "$status" -ne 0 ]
+}
 @test "replacement ports reject occupied and private sockets" {
     export FT_SERVICE_MODE=proxy FT_HTTPS_PROXY_PORT=9443
     echo 'FT_HTTPS_PROXY_PORT=443' > "$root/.env"

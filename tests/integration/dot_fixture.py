@@ -8,7 +8,7 @@ import threading
 import time
 
 ROOT = pathlib.Path("/root/fixture")
-TARGETS = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
+TARGETS = ("1.1.1.1", "8.8.8.8", "9.9.9.9", "192.0.2.2")
 ADDRESS = "93.184.216.34"
 
 
@@ -23,7 +23,7 @@ class Resolver(socketserver.StreamRequestHandler):
             qname = query[12:end-1]
             record = query[end:end+2] == b"\x00\x01"
             with (ROOT / "queries").open("a") as log:
-                print(self.server.server_address[0], qname.hex(), file=log)
+                print(self.server.server_address[0], qname.hex() or "00", file=log)
             if qname == b"\x07delayed\x07example":
                 # Exceed the default UDP discard interval on patched Unbound releases.
                 time.sleep(2.2)

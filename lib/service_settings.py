@@ -8,7 +8,7 @@ KEYS = (
     "FT_SERVICE_MODE", "FT_VLESS_PUBLIC_PORT", "FT_HTTPS_PROXY_PORT",
     "FT_SOCKS_TLS_PORT", "FT_HTTP_PLAIN_PORT", "FT_SOCKS_PLAIN_PORT",
 )
-FLAGS = {"FT_MANAGED_DNS", "ENABLE_PUBLIC_PROXY", "ENABLE_PROXY_TLS", "PROXY_NOTLS_ENABLED"}
+FLAGS = {"FT_MANAGED_DNS", "FT_DNS_CONFIG_SHA256", "ENABLE_PUBLIC_PROXY", "ENABLE_PROXY_TLS", "PROXY_NOTLS_ENABLED"}
 
 
 def read_fields(path):
@@ -94,6 +94,9 @@ def read_settings(root):
     fields = read_fields(root / ".env")
     if fields.get("FT_MANAGED_DNS", "0") not in ("0", "1"):
         raise ValueError(".env: invalid FT_MANAGED_DNS")
+    if "FT_DNS_CONFIG_SHA256" in fields and (fields.get("FT_MANAGED_DNS") != "1" or
+                                             not re.fullmatch("[a-f0-9]{64}", fields["FT_DNS_CONFIG_SHA256"])):
+        raise ValueError("The saved DNS fingerprint requires matching managed DNS settings.")
     legacy = not any(key in fields for key in KEYS)
     if legacy:
         values = legacy_settings(root / "config/xray_config.json", root / "config/nginx/nginx.conf", fields)

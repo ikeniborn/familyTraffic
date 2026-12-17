@@ -55,3 +55,51 @@ setup() {
     [ "$status" -eq 2 ]
     [ "$(cat "$events")" = pending ]
 }
+
+@test "unavailable Smart DNS keeps the guard even if the ordinary DNS probe works" {
+    BACKUP=$BATS_TEST_TMPDIR
+    touch "$BACKUP/dns-started" "$BACKUP/services-started"
+    echo '{"phase":"applying-services"}' >"$BACKUP/state.json"
+    dns_lookup_ok() { return 0; }
+    dns_local_ok() { return 0; }
+    dns_probe() { return 0; }
+    dns_routes_ok() { return 2; }
+    run failed_deployment
+    [ "$status" -eq 2 ]
+    [ "$(cat "$events")" = pending ]
+}
+
+@test "service check failure restores only if the encrypted route still works" {
+    DEPLOY_ROOT=$BATS_TEST_TMPDIR OPERATION=fresh FT_DNS_CANDIDATE=1 FT_VLESS_PUBLIC_PORT=''
+    load_service_settings() { :; }
+    verify_selected_listeners() { :; }
+    current_ssh_connection() { :; }
+    dns_match_candidate() { :; }
+    dns_check() { :; }
+    managed_container_dns() { :; }
+    verify_health() { touch "$events"; return 1; }
+    dns_routes_ok() { if [[ -e $events ]]; then return 2; fi; }
+    run check_generation
+    [ "$status" -eq 2 ]
+    dns_routes_ok() { return 0; }
+    run check_generation
+    [ "$status" -eq 1 ]
+}
+
+@test "every DNS owner seals the candidate before activation" {
+    BACKUP=$BATS_TEST_TMPDIR
+    OPERATION=fresh FT_DNS_CANDIDATE=1
+    mkdir "$BACKUP/stage"
+    touch "$BACKUP"/{checksum,operation,ufw,resolv-target,resolv-content,profiles,stage/previous.nft}
+    echo resolved >"$BACKUP/stage/owner"
+    echo original >"$BACKUP/stage/unbound.conf"
+    seal_inventory
+    verify_inventory_seal
+    echo tampered >>"$BACKUP/stage/unbound.conf"
+    run verify_inventory_seal
+    [ "$status" -ne 0 ]
+    DNS_CONFIG=$BATS_TEST_TMPDIR/live
+    cp "$BACKUP/stage/unbound.conf" "$DNS_CONFIG"
+    run dns_match_candidate
+    [ "$status" -ne 0 ]
+}
