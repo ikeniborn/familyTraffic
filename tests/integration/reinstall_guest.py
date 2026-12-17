@@ -51,9 +51,10 @@ systemd-run -q --unit=dot-test ip netns exec upstream python3 /root/src/tests/in
 sleep 1
 systemctl is-active --quiet dot-test
 """
+# Deliver packets to tcpdump immediately so stopping a short capture cannot lose its last batch.
 CONTROL = r"""
 set -eu
-systemd-run -q --unit=ft-capture tcpdump -U -Q out -ni lab0 -w /root/control.pcap 'dst port 53'
+systemd-run -q --unit=ft-capture tcpdump --immediate-mode -U -Q out -ni lab0 -w /root/control.pcap 'dst port 53'
 sleep 1
 systemctl is-active --quiet ft-capture
 for addr in 192.0.2.2 2001:db8:1::2; do
@@ -68,7 +69,7 @@ done; done
 tcpdump -nr /root/control.pcap 2>/dev/null | wc -l
 """
 CAPTURE = r"""
-systemd-run -q --unit=ft-window tcpdump -U -Q out -ni any -w /root/window.pcap 'dst port 53 and not dst net 127.0.0.0/8 and not dst host ::1 or dst port 853'
+systemd-run -q --unit=ft-window tcpdump --immediate-mode -U -Q out -ni any -w /root/window.pcap 'dst port 53 and not dst net 127.0.0.0/8 and not dst host ::1 or dst port 853'
 sleep 1
 systemctl is-active --quiet ft-window
 """

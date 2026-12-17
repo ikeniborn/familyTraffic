@@ -160,13 +160,14 @@ getent ahostsv4 "host-$round.example" | grep -q 93.184.216.34
 docker exec familytraffic nslookup -type=A "container-$round.example" | grep -q 93.184.216.34
 """
 UPSTREAM = r"""
+# Guest.run includes stderr on failure. Trace only these synthetic DNS probes.
+set -x
 for type in TXT SRV HTTPS; do
     dig +tries=1 +time=5 @127.0.0.1 "bare$type." "$type" +noall +comments | grep -Fq 'status: NOERROR'
 done
 test "$(dig @127.0.0.1 +tries=1 +time=5 +short delayed.example A)" = 93.184.216.34
 ip -n upstream addr del 1.1.1.1/32 dev lo
 test "$(dig @127.0.0.1 +tries=1 +time=6 +short alternate.example A)" = 93.184.216.34
-ip -n upstream addr add 1.1.1.1/32 dev lo
 """
 
 
@@ -236,7 +237,9 @@ PY""")
         self.assertEqual(answer, "93.184.216.34")
         self.assertIn(("1.1.1.1", wire_name(challenge)), list(queries(vm))[start:])
         vm.run(UPSTREAM)
+        # A pending TCP request can reach the primary as soon as its address returns.
         records = list(queries(vm))[start:]
+        vm.run("ip -n upstream addr add 1.1.1.1/32 dev lo")
         names = {name for _, name in records}
         for name in ("baretxt", "baresrv", "barehttps", "delayed.example"):
             self.assertIn(wire_name(name), names)
