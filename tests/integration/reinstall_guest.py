@@ -40,6 +40,7 @@ ip -6 addr add 2001:db8:1::1/64 dev lab0 nodad
 ip link set lab0 up
 ip -n upstream link set lo up
 ip -n upstream addr add 192.0.2.2/24 dev peer0
+ip -n upstream addr add 192.0.2.8/32 dev peer0
 ip -n upstream -6 addr add 2001:db8:1::2/64 dev peer0 nodad
 ip -n upstream link set peer0 up
 for ip in 1.1.1.1 8.8.8.8 9.9.9.9 93.184.216.34; do

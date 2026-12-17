@@ -218,7 +218,9 @@ def available(name, targets=TARGETS, *, route_only=False, measure=False):
             probe_dot(address, hostname, name, route_only=route_only)
             timings.append((time.monotonic() - start, hostname))
         except (ValueError, OSError):
-            print(f"No verified answer from {hostname}", file=sys.stderr)
+            print(f"No verified answer from {hostname} ({address})", file=sys.stderr)
+    if len(targets) > 1 and len(timings) == 1:
+        print("No verified backup for this DNS group. Only one server replied.", file=sys.stderr)
     if measure and timings:
         seconds, hostname = min(timings)
         print(f"Fastest verified reply: {hostname} ({seconds * 1000:.0f} ms). "

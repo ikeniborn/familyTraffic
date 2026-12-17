@@ -4,8 +4,8 @@ import unittest
 from reinstall_guest import CAPTURE, FRESH, PROMPT, STOP, TRAFFIC, guest
 from test_opennebula_dns_vm import queries, wire_name
 
-CUSTOM = r"2\n192.0.2.2\nresolver.example\n"
-SMART = r"3\n192.0.2.2\nresolver.example\n"
+CUSTOM = r"2\n192.0.2.2\nyes\nresolver.example\n"
+SMART = r"3\n192.0.2.2\nyes\nresolver.example\n"
 SPLIT = SMART + r"2\nprotected.example\n"
 FINGERPRINT = "sha256sum /etc/unbound/familytraffic.conf /opt/familytraffic/{.env,data/users.json}"
 PUBLIC = {"1.1.1.1", "8.8.8.8", "9.9.9.9"}
@@ -31,6 +31,26 @@ def fresh(vm, answers, verification="complete_deployment"):
 
 
 class ResolverChoice(unittest.TestCase):
+    def test_smart_dns_keeps_serving_uncached_names_when_either_server_fails(self):
+        with guest() as vm:
+            pair = r"3\n192.0.2.2\n192.0.2.8\nresolver.example\nresolver.example\n2\nprotected.example\n"
+            fresh(vm, pair)
+            vm.run(CAPTURE)
+            for offline, online in (("192.0.2.2", "192.0.2.8"), ("192.0.2.8", "192.0.2.2")):
+                name = f"via-{online[-1]}.protected.example"
+                rule = f"INPUT -d {offline} -p tcp --dport 853 -j REJECT --reject-with tcp-reset"
+                vm.run(f"""
+ip netns exec upstream iptables -I {rule}
+test "$(dig +tries=2 +time=8 +short @127.0.0.1 {name}. A)" = 93.184.216.34
+cd /root/src
+source lib/dns_policy.sh
+dns_routes_ok
+ip netns exec upstream iptables -D {rule}
+""")
+                self.assertEqual({ip for ip, qname in queries(vm) if qname == wire_name(name)}, {online})
+            self.assertFalse(any(ip in PUBLIC and name.endswith(wire_name("protected.example")) for ip, name in queries(vm)))
+            self.assertEqual(int(vm.run(STOP)), 0)
+
     def test_exclusive_dns_and_saved_choices(self):
         with guest() as vm:
             fresh(vm, CUSTOM)
@@ -39,6 +59,8 @@ class ResolverChoice(unittest.TestCase):
             before = vm.run(FINGERPRINT)
             log = menu(vm, r"1\nYES\n")
             self.assertIn("DNS provider: Custom DNS servers", log)
+            self.assertIn("No backup DNS server", log)
+            self.assertNotIn("Backup DNS server IP", log)
             self.assertNotIn("Choose DNS", log)
             self.assertEqual(vm.run(FINGERPRINT), before)
             log = reinstall(vm, SMART + r"\n")
@@ -46,7 +68,9 @@ class ResolverChoice(unittest.TestCase):
             self.assertNotIn("Domains and their subdomains", log)
             smart = vm.run(FINGERPRINT)
             self.assertNotEqual(before, smart)
-            self.assertIn("Deployment verified", reinstall(vm, r"\n"))
+            log = reinstall(vm, r"\n")
+            self.assertIn("Deployment verified", log)
+            self.assertNotIn("Backup DNS server IP", log)
             self.assertEqual(vm.run(FINGERPRINT), smart)
             # A bad certificate must fail before applying any new settings.
             self.assertIn("No verified reply", reinstall(vm, CUSTOM.replace("resolver", "wrong"), 1))

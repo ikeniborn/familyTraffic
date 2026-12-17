@@ -98,6 +98,8 @@ class Selection:
         lines = ["  DNS provider: " + MODES[self.mode]]
         if self.servers:
             lines.extend(f"    {ip} ({host})" for ip, host in self.servers)
+        if len(self.servers) == 1:
+            lines.append("    No backup DNS server for this group.")
         if self.domains:
             lines.append("    Smart DNS for these domains and subdomains: " + ", ".join(self.domains))
             lines.append("    Other domains use automatic encrypted DNS.")
@@ -129,6 +131,22 @@ def addresses(text):
     return ips
 
 
+def prompt_addresses():
+    ips = ask("Server IP addresses (1–3, separated by commas): ", addresses)
+    if len(ips) > 1:
+        return ips
+
+    def backup(text):
+        if text.lower() == "yes":
+            return ips
+        ip = address(text)
+        if ip in ips:
+            raise ValueError("Use a different IP address for the backup.")
+        return ips + (ip,)
+
+    return ask("Backup DNS server IP, or type YES to continue without a backup: ", backup)
+
+
 def check_separate(ips):
     if any(ip in ips for ip, _ in TARGETS):
         raise ValueError("Use a separate Smart DNS address for custom routing.")
@@ -155,8 +173,8 @@ def prompt_selection(saved):
             return saved or Selection()
         if number == "1":
             return Selection()
-        print("Use DNS over TLS on port 853. Include a second server for redundancy.", file=sys.stderr)
-        ips = ask("Server IP addresses (1–3, separated by commas): ", addresses)
+        print("Use DNS over TLS on port 853. Choose two independent servers for redundancy.", file=sys.stderr)
+        ips = prompt_addresses()
         servers = tuple((ip, ask(f"TLS certificate name for {ip}: ", domain_name)) for ip in ips)
         if number == "2":
             return Selection("custom", servers)

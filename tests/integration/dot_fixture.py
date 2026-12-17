@@ -8,7 +8,7 @@ import threading
 import time
 
 ROOT = pathlib.Path("/root/fixture")
-TARGETS = ("1.1.1.1", "8.8.8.8", "9.9.9.9", "192.0.2.2")
+TARGETS = ("1.1.1.1", "8.8.8.8", "9.9.9.9", "192.0.2.2", "192.0.2.8")
 ADDRESS = "93.184.216.34"
 
 

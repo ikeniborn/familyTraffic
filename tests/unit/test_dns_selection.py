@@ -126,6 +126,24 @@ class SelectionTest(unittest.TestCase):
                 self.assertFalse(dns.probe_groups(Selection(mode, SMART)))
                 self.assertEqual([call.args[:2] for call in probe.call_args_list], list(SMART))
 
+    def test_only_one_verified_endpoint_warns_without_switching_providers(self):
+        pair = SMART + (("192.0.2.8", "resolver.example"),)
+        for mode in ("custom", "smart"):
+            for failed in (0, 1):
+                probes = ["ok", "ok"]
+                probes[failed] = TimeoutError()
+                with self.subTest(mode=mode, failed=failed), \
+                        patch.object(dns, "probe_dot", side_effect=probes) as probe, \
+                        patch("sys.stderr", new_callable=io.StringIO) as log:
+                    self.assertTrue(dns.probe_groups(Selection(mode, pair)))
+                    self.assertEqual([call.args[:2] for call in probe.call_args_list], list(pair))
+                    self.assertIn(pair[failed][0], log.getvalue())
+                    self.assertIn("No verified backup", log.getvalue())
+        with patch.object(dns, "probe_dot", return_value="ok"), \
+                patch("sys.stderr", new_callable=io.StringIO) as log:
+            self.assertTrue(dns.probe_groups(Selection("smart", pair)))
+            self.assertNotIn("No verified backup", log.getvalue())
+
     def test_domain_routing_check_does_not_require_a_web_server_at_the_zone_apex(self):
         question = dns.query("site.example")
         for rcode in (0, 3):

@@ -282,11 +282,11 @@ PY""")
             self.assertEqual(vm.run(NETWORK), network)
             before = vm.run(SNAPSHOT)
             vm.run(PROMPT + r"""
-if menu '2\n\n3\n192.0.2.2\nresolver.example\n2\ninternal.edge-provider.example\nyes\n'; then exit 1; fi
+if menu '2\n\n3\n192.0.2.2\nyes\nresolver.example\n2\ninternal.edge-provider.example\nyes\n'; then exit 1; fi
 grep -q 'overlaps the local DNS suffix' /root/menu.log
 """)
             self.assertEqual(vm.run(SNAPSHOT), before)
-            vm.run(PROMPT + r"menu '2\n\n3\n192.0.2.2\nresolver.example\n2\nprotected.example\nyes\n'")
+            vm.run(PROMPT + r"menu '2\n\n3\n192.0.2.2\nyes\nresolver.example\n2\nprotected.example\nyes\n'")
             digest = vm.run("sha256sum /etc/unbound/familytraffic.conf")
             reinstall(vm)
             self.assertIn("DNS provider: Smart DNS", vm.run("cat /root/menu.log"))

@@ -46,11 +46,19 @@ Treat the backup as a secret. It can contain private keys, client credentials an
 Keep earlier backups until verification is complete. A local activation error returns failure even after a successful rollback.
 After a port change, update client profiles from the regenerated exports. An existing account keeps its credentials.
 
+### Xray verification on a fresh install
+
+The installer checks the mounted configuration with the Xray binary inside the running `familytraffic` container.
+This check needs no separate image. If the check fails, the installer stops verification and reports the failure without printing raw Xray output.
+For a local failure, check the rollback result and backup path before retrying. If verification is pending, follow [Interrupted operations](#interrupted-operations).
+
 ## Managed DNS and interrupted work
 
 Fresh proxy and combined installs use a shared Unbound cache. VPN-only setup keeps the host DNS policy.
 A successful managed installation records `FT_MANAGED_DNS=1` in the deployment's `.env`.
 The host and host-network container use loopback. Unbound authenticates upstream servers using DNS over TLS on TCP 853.
+Until first activation, the host keeps its previous DNS policy during package setup and server checks.
+The installer probes the selected addresses over TLS. Other applications can still use the previous resolver until the DNS guard starts.
 Check time synchronization, the system CA store, TCP 853 access, and available RAM first.
 The installer refuses unsupported resolver owners, conflicting listeners, pre-existing private DNS routes or incompatible firewall management.
 
@@ -68,9 +76,15 @@ It cannot fix a TCP timeout between a client and the proxy address.
 | 3 — Smart DNS, then 2 — Custom | Send the listed domains and their subdomains only to Smart DNS. Use the ordinary encrypted pool for other names. |
 
 For either custom servers or Smart DNS, enter one to three distinct server IP addresses, separated by commas.
+If you enter one address, add a second IP at **Backup DNS server IP** or type **yes** in any letter case to proceed without a backup.
+Enter alone repeats this question. Keeping or recovering a saved choice skips it. The summary identifies a single-server group.
 Enter the TLS certificate name from the provider for each address. Use a numeric IPv4 or IPv6 address and a DNS name.
 URLs, plaintext DNS and certificates that fail authentication cannot supply a working endpoint.
-Choose independent endpoints if redundancy is required. A single address has no standby.
+
+Choose independent servers that support the same policy. Unbound can use any address in the group during normal operation.
+Two IPs on one server can fail together. If only one of several servers passes verification, the installer warns that no backup is verified.
+Check the reported IP and certificate name. If all servers in a group fail, uncached queries for that group cannot resolve.
+The installer never adds a public provider to a custom or Smart DNS group.
 
 For custom routing, use a separate Smart DNS address. Enter domain names such as `example.org, example.net`.
 Include a separate domain if a site needs assets or aliases elsewhere. A rule for `example.org` covers `www.example.org` and excludes `notexample.org`.
@@ -385,7 +399,7 @@ Use existing local application and test-node images. The integration tests creat
 only disposable containers. UFW runs in a separate network namespace.
 
 ```bash
-bats tests/unit/test_installer_security_setup.bats tests/unit/test_pending_proxy_setup.bats tests/unit/test_proxy_fail2ban.bats
+bats tests/unit/test_installer_security_setup.bats tests/unit/test_pending_proxy_setup.bats tests/unit/test_proxy_fail2ban.bats tests/unit/test_xray_verification.bats
 FT_TEST_IMAGE=familytraffic:proxy-auth-username python3 tests/integration/test_deferred_proxy.py
 FT_UFW_TEST_IMAGE=familytraffic-security-node:local python3 tests/integration/test_installer_firewall.py
 ```
@@ -428,8 +442,10 @@ python3 tests/integration/test_reinstall_vm.py
 python3 -B tests/integration/test_dns_selection_vm.py -v
 ```
 
-The DNS selection suite uses a fourth, isolated DNS over TLS peer. It checks private routing by destination and query name,
-certificate failures, legacy migration, saved choices, outage recovery, configuration drift and rollback.
+The DNS selection suite uses two isolated DNS over TLS endpoints alongside the simulated ordinary pool.
+It blocks each endpoint in turn and checks where fresh names resolve. It also checks routing, certificate failures,
+legacy migration, saved choices, outage recovery, configuration drift and rollback.
+The reinstall suite checks rollback when the running Xray binary rejects a configuration with valid JSON.
 
 ### OpenNebula test guest
 
