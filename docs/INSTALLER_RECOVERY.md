@@ -269,6 +269,11 @@ If restoration fails, keep the backup and guard. Investigate the failed step bef
 
 ### Verify DNS and proxy access
 
+After the container starts, the installer waits for the local HTTPS landing page on each configured HTTPS and VLESS port.
+A connection refusal can occur while nginx starts. The installer retries up to ten times at one-second intervals.
+If verification fails, check the reported port and the final curl error or page mismatch before retrying.
+This check uses loopback and the configured domain name. Verify external access separately.
+
 Verify a second SSH connection and the expected public ports. On a managed host, inspect the policy and test both DNS paths.
 
 ```bash
