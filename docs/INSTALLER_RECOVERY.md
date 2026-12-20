@@ -63,6 +63,40 @@ The installer probes the selected addresses over TLS. Other applications can sti
 Check time synchronization, the system CA store, TCP 853 access, and available RAM first.
 The installer refuses unsupported resolver owners, conflicting listeners, pre-existing private DNS routes or incompatible firewall management.
 
+### Recover host time before DNS activation
+
+A running NTP service can still have an unsynchronized clock.
+Before preparing encrypted DNS, the installer checks the clock and waits up to 15 seconds for synchronization.
+If the check fails, the installer stops before changing the active DNS policy.
+
+1. Check the clock and time service. For systemd-timesyncd, inspect the selected server and its recent replies.
+
+```bash
+timedatectl
+timedatectl timesync-status
+sudo journalctl -u systemd-timesyncd -b -n 20
+```
+
+2. If the server times out, check outbound UDP port 123 and the return path. Use a reachable time source allowed by your host policy.
+3. In a terminal, the installer can offer Cloudflare if systemd-timesyncd is active and has only fallback servers.
+   Type **yes** to persist the change and restart the service. Press Enter to decline.
+   Without a terminal, the installer only waits and prints recovery instructions.
+4. If the installer stopped, confirm that the following command prints **yes** before running the installer again.
+
+```bash
+timedatectl show -p NTPSynchronized --value
+```
+
+The change affects the entire host. Cloudflare receives NTP requests at 162.159.200.1 or 162.159.200.123.
+The original fallback servers follow these addresses. Explicit network or system NTP settings retain priority.
+The installer leaves other time services and existing drop-ins alone.
+If restart fails or synchronization remains unconfirmed after 30 seconds, the installer removes its new file and restarts the service.
+If synchronization succeeds, the setting survives reboot and later deployment failures.
+
+To undo a successful change, first confirm that the original servers are reachable.
+Inspect `/etc/systemd/timesyncd.conf.d/60-familytraffic-ntp.conf`. Remove only the installer-created file.
+Restart systemd-timesyncd and verify synchronization again.
+
 ### Choose DNS for the whole server
 
 In the terminal, select a provider before confirming proxy or combined setup.
@@ -268,6 +302,11 @@ Do not make concurrent configuration or account changes during recovery.
 If restoration fails, keep the backup and guard. Investigate the failed step before retrying.
 
 ### Verify DNS and proxy access
+
+After the container starts, the installer waits for the local HTTPS landing page on each configured HTTPS and VLESS port.
+A connection refusal can occur while nginx starts. The installer retries up to ten times at one-second intervals.
+If verification fails, check the reported port and the final curl error or page mismatch before retrying.
+This check uses loopback and the configured domain name. Verify external access separately.
 
 Verify a second SSH connection and the expected public ports. On a managed host, inspect the policy and test both DNS paths.
 

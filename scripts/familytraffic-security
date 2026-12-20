@@ -344,12 +344,22 @@ security_verify_traffic() {
     [[ -n "$domain" && "$domain" != *$'\n'* ]] || return 1
     if [[ -n ${FT_HTTPS_PROXY_PORT:-} ]]; then
         docker exec familytraffic cat /usr/share/familytraffic/landing.html > "$SECURITY_WORK/expected.html" || return 1
-        local port
+        local port error
         for port in "$FT_HTTPS_PROXY_PORT" "${FT_VLESS_PUBLIC_PORT:-}"; do
             [[ -n $port ]] || continue
-            curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
-                --noproxy '*' --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/" > "$SECURITY_WORK/actual.html" || return 1
-            cmp -s "$SECURITY_WORK/expected.html" "$SECURITY_WORK/actual.html" || return 1
+            echo "Waiting for HTTPS on port $port..." >&2
+            # Capture retry diagnostics separately from the page bytes.
+            if ! error=$(curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
+                --noproxy '*' --resolve "$domain:$port:127.0.0.1" "https://$domain:$port/" 2>&1 > "$SECURITY_WORK/actual.html"); then
+                echo "HTTPS check failed on port $port." >&2
+                # A TLS error can include several lines of explanatory text.
+                awk '/^curl: / {last=$0} END {print last ? last : $0}' <<< "$error" >&2
+                return 1
+            fi
+            cmp -s "$SECURITY_WORK/expected.html" "$SECURITY_WORK/actual.html" || {
+                echo "Unexpected HTTPS landing page on port $port." >&2
+                return 1
+            }
         done
     fi
     # Keep credentials in a private curl config, outside argv and diagnostic output.
