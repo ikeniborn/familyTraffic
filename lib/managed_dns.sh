@@ -88,6 +88,72 @@ dns_match_owner() {
     }
 }
 
+dns_wait_time() {
+    local remaining=$1 state
+    while true; do
+        state=$(timedatectl show -p NTPSynchronized --value) || return 2
+        case $state in
+            yes) return 0 ;;
+            no) ;;
+            *) return 2 ;;
+        esac
+        (( remaining > 0 )) || return 1
+        if (( remaining == $1 )); then echo "Waiting up to $1 seconds for host time synchronization..." >&2; fi
+        sleep 1 || return 2
+        remaining=$((remaining - 1))
+    done
+}
+
+dns_offer_ntp() (
+    local file=$1 settings fallback answer state temp
+    [[ ! -e $file && ! -L $file ]] || return 1
+    systemctl is-active --quiet systemd-timesyncd || return 1
+    settings=$(timedatectl show-timesync --all) || return 1
+    grep -qx 'LinkNTPServers=' <<<"$settings" || return 1
+    grep -qx 'SystemNTPServers=' <<<"$settings" || return 1
+    if grep -q '^RuntimeNTPServers=.' <<<"$settings"; then return 1; fi
+    fallback=$(sed -n 's/^FallbackNTPServers=//p' <<<"$settings")
+    [[ $fallback =~ ^[a-zA-Z0-9.:[:blank:]-]+$ ]] || return 1
+
+    echo "Cloudflare will receive time requests from this host. Existing fallback servers will follow Cloudflare." >&2
+    echo "This change persists in $file even if a later installation step fails." >&2
+    answer=$(prompt_yes_no 'Add Cloudflare NTP (162.159.200.1, 162.159.200.123) and restart systemd-timesyncd?' no) || return 1
+    [[ $answer == yes ]] || return 1
+
+    # The regular time service may have synchronized while the prompt was open.
+    state=$(timedatectl show -p NTPSynchronized --value) || return 1
+    [[ $state == yes ]] && return 0
+    [[ $state == no ]] || return 1
+    mkdir -p "${file%/*}" || return 1
+    temp=$(mktemp "$file.XXXXXX") || return 1
+    # Publish without overwriting a concurrent change. Roll back only our own inode.
+    trap '
+        if [[ $file -ef $temp ]]; then
+            echo "Time sync failed. Restoring the previous systemd-timesyncd configuration." >&2
+            rm -- "$file" && systemctl restart systemd-timesyncd || echo "Check time service recovery and $file." >&2
+        fi
+        rm -f -- "$temp"
+    ' EXIT
+    printf '[Time]\nFallbackNTP=\nFallbackNTP=162.159.200.1 162.159.200.123 %s\n' "$fallback" >"$temp" || return 1
+    chmod 644 "$temp" && ln -T "$temp" "$file" || return 1
+    systemctl restart systemd-timesyncd && dns_wait_time 30 || return 1
+    rm -- "$temp" || return 1
+    trap - EXIT
+    echo 'Host time synchronized. Cloudflare NTP fallback saved.' >&2
+)
+
+dns_require_time() {
+    local result
+    dns_wait_time 15 && return 0
+    result=$?
+    if [[ $result == 1 && -t 0 ]]; then
+        dns_offer_ntp /etc/systemd/timesyncd.conf.d/60-familytraffic-ntp.conf && return 0
+    fi
+    echo 'Cannot confirm host time synchronization. Check timedatectl, your NTP service and outbound UDP port 123.' >&2
+    echo 'Retry when timedatectl show -p NTPSynchronized --value prints yes. See docs/INSTALLER_RECOVERY.md.' >&2
+    return 1
+}
+
 dns_prepare() {
     local stage=$1 owner sockets package_output
     local -a options=()
@@ -97,7 +163,7 @@ dns_prepare() {
     else
         printf '%s\n' "$owner" >"$stage/owner" || return 1
     fi
-    [[ $(timedatectl show -p NTPSynchronized --value) == yes ]] || { echo 'Synchronize host time first' >&2; return 1; }
+    dns_require_time || return 1
     if [[ ${SAVED_DNS:-0} == 1 ]]; then
         systemctl is-active --quiet familytraffic-unbound || return 1
     elif systemctl is-active --quiet unbound || systemctl is-enabled --quiet unbound ||
