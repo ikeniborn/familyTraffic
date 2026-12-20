@@ -124,7 +124,8 @@ dns_offer_ntp() (
     state=$(timedatectl show -p NTPSynchronized --value) || return 1
     [[ $state == yes ]] && return 0
     [[ $state == no ]] || return 1
-    mkdir -p "${file%/*}" || return 1
+    # The unprivileged timesyncd service must be able to traverse a new directory.
+    (umask 022; mkdir -p "${file%/*}") || return 1
     temp=$(mktemp "$file.XXXXXX") || return 1
     # Publish without overwriting a concurrent change. Roll back only our own inode.
     trap '

@@ -29,6 +29,21 @@ FallbackNTPServers=ntp.ubuntu.com'
     [ "$(grep -c '^restart systemd-timesyncd$' "$calls")" = 1 ]
 }
 
+@test "timesyncd can traverse a new drop-in directory even with a restrictive installer umask" {
+    umask 077
+    local directory="$BATS_TEST_TMPDIR/timesyncd.conf.d"
+    dns_offer_ntp "$directory/ntp.conf" <<<yes
+    [ "$(stat -c %a "$directory")" = 755 ]
+    [ "$(stat -c %a "$directory/ntp.conf")" = 644 ]
+}
+
+@test "the installer preserves the mode of an existing drop-in directory" {
+    local directory="$BATS_TEST_TMPDIR/timesyncd.conf.d"
+    mkdir -m 751 "$directory"
+    dns_offer_ntp "$directory/ntp.conf" <<<yes
+    [ "$(stat -c %a "$directory")" = 751 ]
+}
+
 @test "no change if the clock synchronizes while the offer is open" {
     timedatectl() {
         if [[ $1 == show-timesync ]]; then echo "$servers"; else echo yes; fi
