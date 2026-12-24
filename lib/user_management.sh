@@ -486,9 +486,11 @@ get_user_info() {
     echo ""
 
     # VPN section: VLESS URI + QR
+    local profile_ip=""
     if [[ ${FT_SERVICE_MODE:-both} != proxy && ( "$conn_type" == vpn || "$conn_type" == both ) ]]; then
         local vless_uri
-        vless_uri=$(generate_vless_uri "$username" "$uuid")
+        profile_ip=$(get_server_ip) || return 1
+        vless_uri=$(generate_vless_uri "$username" "$uuid" "$profile_ip") || return 1
 
         echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
         echo -e "${CYAN}  VPN — VLESS Reality${NC}"
@@ -515,27 +517,11 @@ get_user_info() {
         proxy_password=$(echo "$user_json" | jq -r '.proxy_password // empty')
 
         if [[ -n "$proxy_password" && "$proxy_password" != "null" ]]; then
-            local enable_public_proxy domain proxy_host socks_scheme http_scheme
-
-            enable_public_proxy="false"
-            domain=""
-            if [[ -f "$ENV_FILE" ]]; then
-                enable_public_proxy=$(grep -E "^ENABLE_PUBLIC_PROXY=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 || echo "false")
-                domain=$(grep -E "^DOMAIN=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 || echo "")
-            fi
-
-            local server_ip
-            server_ip=$(get_server_ip)
-            if [[ ${FT_SERVICE_MODE-} == proxy || ${FT_SERVICE_MODE-} == both ]]; then enable_public_proxy=true; fi
-
-            if [[ "$enable_public_proxy" == "true" && -n "$domain" ]]; then
-                socks_scheme=socks5; [[ -z ${FT_SOCKS_TLS_PORT-1080} ]] || socks_scheme=socks5s
-                http_scheme=http; [[ -z ${FT_HTTPS_PROXY_PORT-8118} ]] || http_scheme=https
-                proxy_host="$domain"
-            else
-                socks_scheme="socks5"
-                http_scheme="http"
-                proxy_host="$server_ip"
+            local enable_public_proxy proxy_host socks_scheme=socks5 http_scheme=http
+            load_proxy_endpoint enable_public_proxy proxy_host "$profile_ip" || return 1
+            if [[ $enable_public_proxy == true ]]; then
+                [[ -z ${FT_SOCKS_TLS_PORT-1080} ]] || socks_scheme=socks5s
+                [[ -z ${FT_HTTPS_PROXY_PORT-8118} ]] || http_scheme=https
             fi
 
             local socks_uri="${socks_scheme}://${username}:${proxy_password}@${proxy_host}:${FT_SOCKS_TLS_PORT:-${FT_SOCKS_PLAIN_PORT:-1080}}"
@@ -1124,9 +1110,9 @@ generate_vless_uri() {
     local username="$1"
     local uuid="$2"
 
-    # Get server information
-    local server_ip
-    server_ip=$(get_server_ip)
+    local server_ip=${3:-}
+    if [[ -z $server_ip ]]; then server_ip=$(get_server_ip) || return 1; fi
+    is_server_ipv4 "$server_ip" || return 1
 
     # Clients connect to the public nginx listener.
     local server_port=${FT_VLESS_PUBLIC_PORT:-443}
@@ -1357,31 +1343,14 @@ show_proxy_credentials() {
         return 1
     fi
 
-    # Load environment variables to determine proxy mode
-    local enable_public_proxy="false"
-    local domain=""
-    local server_ip
-
-    if [[ -f "$ENV_FILE" ]]; then
-        enable_public_proxy=$(grep -E "^ENABLE_PUBLIC_PROXY=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 || echo "false")
-        domain=$(grep -E "^DOMAIN=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 || echo "")
-    fi
-
-    # Get server IP for display
-    server_ip=$(get_server_ip)
-
-    if [[ ${FT_SERVICE_MODE-} == proxy || ${FT_SERVICE_MODE-} == both ]]; then enable_public_proxy=true; fi
-
-    # Determine proxy schemes and host based on mode
-    local socks_scheme="socks5"
-    local http_scheme="http"
-    local proxy_host="${server_ip}"
+    local enable_public_proxy proxy_host
+    load_proxy_endpoint enable_public_proxy proxy_host || return 1
+    local socks_scheme=socks5 http_scheme=http
     local mode_label="Localhost Only"
 
-    if [[ "$enable_public_proxy" == "true" ]] && [[ -n "$domain" ]]; then
+    if [[ $enable_public_proxy == true ]]; then
         [[ -z ${FT_SOCKS_TLS_PORT-1080} ]] || socks_scheme=socks5s
         [[ -z ${FT_HTTPS_PROXY_PORT-8118} ]] || http_scheme=https
-        proxy_host="${domain}"
         mode_label="Public access ($http_scheme)"
     fi
 
@@ -1463,6 +1432,8 @@ reset_proxy_password() (
         return 1
     fi
 
+    local enable_public_proxy proxy_host
+    load_proxy_endpoint enable_public_proxy proxy_host || return 1
     log_info "Resetting proxy password for user: $username"
 
     # Generate new password
@@ -1491,35 +1462,16 @@ reset_proxy_password() (
 
     # Regenerate proxy configuration files with new password (TASK-11.4)
     log_info "Regenerating proxy configuration files..."
-    if ! export_all_proxy_configs "$username" "$new_password"; then
+    if ! export_all_proxy_configs "$username" "$new_password" "$proxy_host"; then
         log_warning "Failed to regenerate proxy configs"
     fi
 
-    # Load environment variables to determine proxy mode
-    local enable_public_proxy="false"
-    local domain=""
-    local server_ip
-
-    if [[ -f "$ENV_FILE" ]]; then
-        enable_public_proxy=$(grep -E "^ENABLE_PUBLIC_PROXY=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 || echo "false")
-        domain=$(grep -E "^DOMAIN=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2 || echo "")
-    fi
-
-    # Get server IP for display
-    server_ip=$(get_server_ip)
-
-    if [[ ${FT_SERVICE_MODE-} == proxy || ${FT_SERVICE_MODE-} == both ]]; then enable_public_proxy=true; fi
-
-    # Determine proxy schemes and host based on mode
-    local socks_scheme="socks5"
-    local http_scheme="http"
-    local proxy_host="${server_ip}"
+    local socks_scheme=socks5 http_scheme=http
     local mode_label="v3.2"
 
-    if [[ "$enable_public_proxy" == "true" ]] && [[ -n "$domain" ]]; then
+    if [[ $enable_public_proxy == true ]]; then
         [[ -z ${FT_SOCKS_TLS_PORT-1080} ]] || socks_scheme=socks5s
         [[ -z ${FT_HTTPS_PROXY_PORT-8118} ]] || http_scheme=https
-        proxy_host="${domain}"
         mode_label="v4.0 - Public TLS"
     fi
 
@@ -1552,32 +1504,28 @@ reset_proxy_password() (
 # ============================================================================
 
 # =============================================================================
-# FUNCTION: get_server_ip
-# =============================================================================
-# Description: Get external server IP address from ENV_FILE or auto-detect
-# Returns: IP address string or "SERVER_IP_NOT_DETECTED" fallback
-# Related: v3.2 Public Proxy Support
-# =============================================================================
-get_server_ip() {
-    local server_ip=""
-
-    # Try reading from ENV_FILE first (preferred method)
-    if [[ -f "$ENV_FILE" ]]; then
-        server_ip=$(sed -n 's/^SERVER_IP=//p' "$ENV_FILE")
+# Resolve the endpoint once before changing accounts or writing client files.
+load_proxy_endpoint() {
+    local -n public_ref=$1 host_ref=$2
+    public_ref=false
+    host_ref=""
+    if [[ -f $ENV_FILE ]]; then
+        public_ref=$(sed -n 's/^ENABLE_PUBLIC_PROXY=//p' "$ENV_FILE") || return 1
+        host_ref=$(sed -n 's/^DOMAIN=//p' "$ENV_FILE") || return 1
+        case ${FT_SERVICE_MODE-} in
+            proxy|both) public_ref=true ;;
+            vpn) public_ref=false ;;
+        esac
     fi
-
-    # Fallback: auto-detect if not in ENV_FILE or if empty
-    if [[ -z "$server_ip" || "$server_ip" == "SERVER_IP_NOT_DETECTED" ]]; then
-        server_ip=$(curl -s --max-time 5 ifconfig.me 2>/dev/null)
+    if [[ $public_ref != true ]]; then
+        host_ref=127.0.0.1
+    elif [[ $host_ref == *:* ]]; then
+        echo 'IPv6 proxy endpoints are unsupported. Set DOMAIN to an IPv4-only DNS name.' >&2
+        return 1
+    elif [[ -z $host_ref ]]; then
+        host_ref=${3:-}
+        if [[ -z $host_ref ]]; then host_ref=$(get_server_ip) || return 1; fi
     fi
-
-    # Final fallback
-    if [[ -z "$server_ip" ]]; then
-        server_ip="SERVER_IP_NOT_DETECTED"
-        log_warning "Failed to detect server IP address"
-    fi
-
-    echo "$server_ip"
 }
 
 # =============================================================================
@@ -1611,6 +1559,9 @@ proxy_client_address() {
     fi
     if [[ ${ENABLE_PUBLIC_PROXY:-false} != true ]]; then
         host=127.0.0.1 scheme=$protocol
+    elif [[ $host == *:* ]]; then
+        echo "IPv6 proxy endpoints are unsupported." >&2
+        return 1
     elif [[ -z ${DOMAIN:-} ]]; then
         host=$(get_server_ip) || return 1
     fi
@@ -1626,7 +1577,9 @@ export_socks5_config() {
     mkdir -p "$output_dir"
     chmod 700 "$output_dir"
 
-    proxy_client_address socks5 "$username:$password" > "$output_dir/socks5_config.txt" || return 1
+    local address
+    address=$(proxy_client_address socks5 "$username:$password") || return 1
+    printf '%s\n' "$address" > "$output_dir/socks5_config.txt" || return 1
     chmod 600 "$output_dir/socks5_config.txt"
 
     # No-TLS variant (port 1081)
@@ -1661,7 +1614,9 @@ export_http_config() {
     mkdir -p "$output_dir"
     chmod 700 "$output_dir"
 
-    proxy_client_address http "$username:$password" > "$output_dir/http_config.txt" || return 1
+    local address
+    address=$(proxy_client_address http "$username:$password") || return 1
+    printf '%s\n' "$address" > "$output_dir/http_config.txt" || return 1
     chmod 600 "$output_dir/http_config.txt"
 
     # No-TLS variant (port 8119)
@@ -1914,29 +1869,6 @@ export_all_proxy_configs() {
     PROXY_NOTLS_ENABLED=$(resolve_proxy_notls "${PROXY_NOTLS_ENABLED-}" "$ENV_FILE") || return 1
     export PROXY_NOTLS_ENABLED
 
-    # Load environment variables from .env file (v3.4 TLS support)
-    # Required for export functions to determine protocol (socks5/socks5s, http/https)
-    if [[ -f "$ENV_FILE" ]]; then
-        # Export variables so they're available in export_* functions
-        ENABLE_PUBLIC_PROXY=$(sed -n 's/^ENABLE_PUBLIC_PROXY=//p' "$ENV_FILE")
-        if [[ -n ${FT_SERVICE_MODE-} ]]; then
-            if [[ $FT_SERVICE_MODE == vpn ]]; then ENABLE_PUBLIC_PROXY=false; else ENABLE_PUBLIC_PROXY=true; fi
-        fi
-        export ENABLE_PUBLIC_PROXY
-        export ENABLE_PROXY_TLS=$(grep -E "^ENABLE_PROXY_TLS=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2)
-        export DOMAIN=$(grep -E "^DOMAIN=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2)
-
-        # Set defaults if not found in .env
-        [[ -z "$ENABLE_PUBLIC_PROXY" ]] && export ENABLE_PUBLIC_PROXY="false"
-        [[ -z "$ENABLE_PROXY_TLS" ]] && export ENABLE_PROXY_TLS="false"
-        [[ -z "$DOMAIN" ]] && export DOMAIN=""
-    else
-        # .env file not found, use defaults (no TLS)
-        export ENABLE_PUBLIC_PROXY="false"
-        export ENABLE_PROXY_TLS="false"
-        export DOMAIN=""
-    fi
-
     # If password not provided, read from users.json
     if [[ -z "$proxy_password" ]]; then
         proxy_password=$(jq -r ".users[] | select(.username == \"$username\") | .proxy_password" "$USERS_JSON" 2>/dev/null)
@@ -1947,6 +1879,11 @@ export_all_proxy_configs() {
             return 0
         fi
     fi
+
+    load_proxy_endpoint ENABLE_PUBLIC_PROXY DOMAIN "${3:-}" || return 1
+    ENABLE_PROXY_TLS=false
+    if [[ -f $ENV_FILE ]] && grep -qx ENABLE_PROXY_TLS=true "$ENV_FILE"; then ENABLE_PROXY_TLS=true; fi
+    export ENABLE_PUBLIC_PROXY ENABLE_PROXY_TLS DOMAIN
 
     local output_dir="${CLIENTS_DIR}/${username}"
 
@@ -2020,28 +1957,33 @@ regenerate_configs() {
         log_warning "  Proxy password: [not set - proxy may not be enabled]"
     fi
 
+    # Resolve both endpoints before replacing any existing files.
+    local profile_ip="" proxy_host="" enable_public_proxy
+    if [[ $connection_type != proxy && ${FT_SERVICE_MODE:-both} != proxy && -n $uuid && $uuid != null ]]; then
+        profile_ip=$(get_server_ip) || return 1
+    fi
+    if [[ ${FT_SERVICE_MODE:-both} != vpn && $connection_type != vpn && -n "$proxy_password" ]]; then
+        load_proxy_endpoint enable_public_proxy proxy_host "$profile_ip" || return 1
+    fi
+
     # Step 3: Regenerate VLESS configuration
     local user_dir="${CLIENTS_DIR}/${username}"
     mkdir -p "$user_dir"
     chmod 700 "$user_dir"
 
-    if [[ $connection_type != proxy && ${FT_SERVICE_MODE:-both} != proxy && -n $uuid && $uuid != null ]]; then
+    if [[ -n $profile_ip ]]; then
         log_info "Regenerating VLESS configuration..."
 
         # Generate VLESS URI
         local vless_uri
-        vless_uri=$(generate_vless_uri "$username" "$uuid")
+        vless_uri=$(generate_vless_uri "$username" "$uuid" "$profile_ip") || return 1
 
-        # Save VLESS URI
-        echo "$vless_uri" > "${user_dir}/vless_uri.txt"
-        chmod 600 "${user_dir}/vless_uri.txt"
-        log_success "VLESS URI updated"
+        export_connection_config "$username" "$uuid" "$vless_uri" || return 1
 
         # Generate QR code if qrencode available
         if command -v qrencode &>/dev/null; then
-            qrencode -o "${user_dir}/vless_qr.png" -t PNG -s 10 "$vless_uri" 2>/dev/null
-            chmod 600 "${user_dir}/vless_qr.png"
-            log_success "QR code regenerated"
+            generate_qr_png "$username" "$vless_uri" || return 1
+            install -m 600 "${user_dir}/qrcode.png" "${user_dir}/vless_qr.png" || return 1
         else
             log_warning "qrencode not available - QR code not generated"
         fi
@@ -2049,10 +1991,10 @@ regenerate_configs() {
     fi
 
     # Step 4: Regenerate proxy configurations (if proxy enabled)
-    if [[ ${FT_SERVICE_MODE:-both} != vpn && $connection_type != vpn && -n "$proxy_password" ]]; then
+    if [[ -n $proxy_host ]]; then
         log_info "Regenerating proxy configurations..."
 
-        if ! export_all_proxy_configs "$username" "$proxy_password"; then
+        if ! export_all_proxy_configs "$username" "$proxy_password" "$proxy_host"; then
             log_error "Failed to regenerate proxy configs"
             return 1
         fi
@@ -2667,6 +2609,14 @@ create_user() (
         done
     fi
 
+    local profile_ip="" proxy_host="" enable_public_proxy
+    if [[ $connection_type != proxy ]]; then
+        profile_ip=$(get_server_ip) || return 1
+    fi
+    if [[ $connection_type != vpn ]]; then
+        load_proxy_endpoint enable_public_proxy proxy_host "$profile_ip" || return 1
+    fi
+
     exec 201>"$LOCK_FILE" || return 1
     flock -x 201 || return 1
     if user_exists "$username"; then log_error "User already exists"; return 1; fi
@@ -2777,11 +2727,11 @@ create_user() (
     # Step 9: Generate and display VLESS URI (only for vpn or both)
     if [[ "$connection_type" == "vpn" || "$connection_type" == "both" ]]; then
         local vless_uri
-        vless_uri=$(generate_vless_uri "$username" "$uuid")
+        vless_uri=$(generate_vless_uri "$username" "$uuid" "$profile_ip") || return 1
 
         if declare -F generate_qr_code &>/dev/null; then
             # QR generator is available, use it
-            generate_qr_code "$username" "$uuid" "$vless_uri"
+            generate_qr_code "$username" "$uuid" "$vless_uri" || return 1
         else
             # Fallback: just save URI
             echo "$vless_uri" > "${user_dir}/vless_uri.txt"
@@ -2806,7 +2756,7 @@ create_user() (
 
     # Step 10: Export proxy configuration files (TASK-11.4, only for proxy or both)
     if [[ "$connection_type" == "proxy" || "$connection_type" == "both" ]]; then
-        if ! export_all_proxy_configs "$username" "$proxy_password"; then
+        if ! export_all_proxy_configs "$username" "$proxy_password" "$proxy_host"; then
             log_warning "Failed to export proxy configs (continuing anyway)"
         elif [[ "$proxy_password_stdin" == true ]]; then
             echo ""
@@ -3354,7 +3304,7 @@ if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
     export -f export_git_config
     export -f export_all_proxy_configs
     export -f proxy_authority
-    export -f get_server_ip
+    export -f get_server_ip resolve_server_ipv4 get_server_public_ip is_server_ipv4 validate_ip load_proxy_endpoint proxy_client_address
     export -f log_info
     export -f log_success
     export -f log_warning

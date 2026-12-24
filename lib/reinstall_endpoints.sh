@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 source "$(dirname "${BASH_SOURCE[0]}")/reinstall.sh"
+source "$REINSTALL_LIB/common.sh"
 source "$REINSTALL_LIB/nginx_stream_generator.sh"
 source "$REINSTALL_LIB/../scripts/familytraffic-security"
 
@@ -12,6 +13,9 @@ stage_endpoints() (
     cp "$root/config/xray_config.json" "$stage/config/" || return 1
     [[ -z $FT_HTTP_PLAIN_PORT ]] || notls=true
     domain=$(sed -n 's/^DOMAIN=//p' "$root/.env")
+    if [[ ${OPERATION:-} == reinstall && $FT_SERVICE_MODE != vpn && -n $domain ]]; then
+        check_proxy_aaaa "$domain" || return 1
+    fi
     render_proxy_listeners "/etc/letsencrypt/live/$domain" "$notls" >"$stage/proxy-listeners.conf" || return 1
     python3 -B - "$REINSTALL_LIB" "$root" "$stage" <<'PY' || return 1
 import json, os, re, sys
@@ -50,6 +54,12 @@ PY
     if [[ $FT_SERVICE_MODE != vpn ]]; then
         export SECURITY_ROOT=$stage SECURITY_LIB=$REINSTALL_LIB SECURITY_XRAY=$stage/config/xray_config.json
         security_stage_nginx "$stage/config/nginx/nginx.conf" "$stage/config/nginx/nginx.conf" "$notls" || return 1
+    fi
+    if [[ ${OPERATION:-} == reinstall && ( $FT_SERVICE_MODE != proxy || -z $domain ) ]]; then
+        local server_ip
+        server_ip=$(resolve_server_ipv4 "$stage/.env") || return 1
+        sed -i '/^SERVER_IP=/d' "$stage/.env" || return 1
+        printf 'SERVER_IP=%s\n' "$server_ip" >> "$stage/.env" || return 1
     fi
     # The child expands its own variables after loading the staged settings.
     # shellcheck disable=SC2016

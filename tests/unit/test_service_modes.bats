@@ -188,6 +188,7 @@ ENV
 
 @test "first proxy user's failed activation restores the pending receiver and database" {
     proxy_settings
+    echo 'DOMAIN=proxy.example' >> "$root/.env"
     load_service_settings "$root"
     export XRAY_CONFIG="$root/xray.json" USERS_JSON="$root/users.json" LOCK_FILE="$root/users.lock"
     export CLIENTS_DIR="$root/clients" ENV_FILE="$root/.env"

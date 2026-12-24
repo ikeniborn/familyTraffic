@@ -1171,7 +1171,7 @@ create_env_file() {
 
     # Detect external server IP
     local server_ip
-    server_ip=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "SERVER_IP_NOT_DETECTED")
+    server_ip=$(get_server_ip) || return 1
 
     local staged_env key
     staged_env=$(mktemp "${ENV_FILE}.XXXXXX") || return 1

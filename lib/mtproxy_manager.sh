@@ -47,6 +47,7 @@
 # ============================================================================
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # ============================================================================
 # Global Variables
@@ -410,54 +411,6 @@ mtproxy_is_running() {
 }
 
 # ============================================================================
-# FUNCTION: get_server_ip (v6.1)
-# ============================================================================
-# Description: Get server's public IP address
-#
-# Parameters:
-#   None
-#
-# Returns:
-#   Stdout: IP address
-#   Exit: 0 on success, 1 on failure
-#
-# Example:
-#   server_ip=$(get_server_ip)
-# ============================================================================
-get_server_ip() {
-    local ip=""
-
-    # Method 1: Try ip route (most reliable for VPS)
-    if command -v ip &>/dev/null; then
-        ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[^ ]+' | head -1)
-    fi
-
-    # Method 2: Try hostname -I (fallback)
-    if [[ -z "$ip" ]] && command -v hostname &>/dev/null; then
-        ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    fi
-
-    # Method 3: Try external IP detection (last resort)
-    if [[ -z "$ip" ]]; then
-        # Try multiple services for reliability
-        for service in "ifconfig.me" "icanhazip.com" "ipinfo.io/ip"; do
-            ip=$(curl -s --max-time 5 "https://${service}" 2>/dev/null | grep -oE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$')
-            if [[ -n "$ip" ]]; then
-                break
-            fi
-        done
-    fi
-
-    if [[ -z "$ip" ]]; then
-        mtproxy_log_error "Failed to detect server IP"
-        return 1
-    fi
-
-    echo "$ip"
-    return 0
-}
-
-# ============================================================================
 # FUNCTION: generate_mtproxy_deeplink (v6.1)
 # ============================================================================
 # Description: Generate Telegram MTProxy deep link for user
@@ -506,11 +459,9 @@ generate_mtproxy_deeplink() {
 
     # Get server IP if not provided
     if [[ -z "$server_ip" ]]; then
-        server_ip=$(get_server_ip)
-        if [[ -z "$server_ip" ]]; then
-            return 1
-        fi
+        server_ip=$(get_server_ip) || return 1
     fi
+    is_server_ipv4 "$server_ip" || return 1
 
     local mtproxy_port="${MTPROXY_PORT}"
 
@@ -640,7 +591,7 @@ show_mtproxy_config() {
 
     # Get server IP
     local server_ip
-    server_ip=$(get_server_ip)
+    server_ip=$(get_server_ip) || return 1
 
     local mtproxy_port="${MTPROXY_PORT}"
 

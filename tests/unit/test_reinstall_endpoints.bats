@@ -54,3 +54,31 @@ setup() {
     [ "$status" -ne 0 ]
     [ "$(cat "$stage/deleted")" = '--force delete allow 443/tcp' ]
 }
+
+@test "reinstall checks the saved proxy domain before staging exports" {
+    OPERATION=reinstall
+    dig() {
+        echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1'
+        echo 'test.example. 60 IN AAAA 2001:db8::1'
+    }
+    run stage_endpoints "$node" "$stage"
+    [ "$status" -ne 0 ]
+    [[ $output == *'IPv4 only'* ]]
+    [ ! -e "$stage/data/clients/alice/http_config.txt" ]
+    cmp "$before" "$node/data/users.json"
+}
+
+@test "VPN reinstall repairs a saved IPv6 only in the staged settings and profiles" {
+    OPERATION=reinstall
+    readonly ENV_FILE="$node/.env"
+    sed -i 's/^FT_SERVICE_MODE=.*/FT_SERVICE_MODE=vpn/;s/^FT_VLESS_PUBLIC_PORT=.*/FT_VLESS_PUBLIC_PORT=443/;s/^FT_HTTPS_PROXY_PORT=.*/FT_HTTPS_PROXY_PORT=/;s/^ENABLE_PROXY_TLS=.*/ENABLE_PROXY_TLS=false/' "$ENV_FILE"
+    echo 'SERVER_IP=2001:db8::8' >> "$ENV_FILE"
+    echo '{"users":[{"username":"alice","connection_type":"vpn","uuid":"00000000-0000-0000-0000-000000000001","shortId":"ab12"}]}' > "$node/data/users.json"
+    echo '{"inbounds":[{"tag":"vless-reality","protocol":"vless","port":8443}]}' > "$node/config/xray_config.json"
+    load_service_settings "$node"
+    curl() { echo 192.0.2.44; }
+    stage_endpoints "$node" "$stage"
+    grep -Fxq 'SERVER_IP=2001:db8::8' "$ENV_FILE"
+    grep -Fxq 'SERVER_IP=192.0.2.44' "$stage/.env"
+    grep -Fq '@192.0.2.44:443?' "$stage/data/clients/alice/vless_uri.txt"
+}

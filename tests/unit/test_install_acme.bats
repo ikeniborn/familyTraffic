@@ -129,3 +129,20 @@ load '../test_helper'
     grep -q -- '-D ufw-user-input' "$trace"
     [ ! -e "$state" ]
 }
+
+@test "the certificate preflight refuses a new AAAA record via the managed resolver" {
+    source lib/certbot_setup.sh
+    FT_MANAGED_DNS=1
+    dig() {
+        if [[ ${5:-} == AAAA && $* == *'@127.0.0.1'* ]]; then
+            echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 2'
+            echo 'proxy.example. 60 IN CNAME alias.example.'
+            echo 'alias.example. 60 IN AAAA 2001:db8::2'
+        else
+            echo 192.0.2.1
+        fi
+    }
+    run validate_domain_dns proxy.example 192.0.2.1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'IPv4 only'* ]]
+}

@@ -71,14 +71,14 @@ setup() {
 
 @test "domain retry accepts mixed-case yes without lowercasing the operator's data" {
     get_server_public_ip() { echo 192.0.2.1; }
-    dig() { if [[ $2 == proxy.example ]]; then echo 192.0.2.1; fi; }
+    dig() { if [[ ${5:-} == AAAA ]]; then echo "status: NOERROR,"; elif [[ $2 == proxy.example ]]; then echo 192.0.2.1; fi; }
     prompt_domain_email <<< $'missing.example\nyEs\nproxy.example\nOps@example.org'
     [ "$DOMAIN:$EMAIL" = proxy.example:Ops@example.org ]
 }
 
 @test "declining a DNS mismatch asks for the domain again" {
     get_server_public_ip() { echo 192.0.2.1; }
-    dig() { echo 192.0.2.2; }
+    dig() { if [[ ${5:-} == AAAA ]]; then echo "status: NOERROR,"; else echo 192.0.2.2; fi; }
     prompt_domain_email <<< $'first.example\nnO\nsecond.example\nyes!\nYeS\nOps@example.org'
     [ "$DOMAIN:$EMAIL" = second.example:Ops@example.org ]
 }
@@ -278,4 +278,32 @@ EOF
         [[ "$output" == *'separate Smart DNS address'*'DNS provider: Automatic'*'Operation cancelled'* ]]
         [[ "$output" != *'Domains and their subdomains'* && "$output" != *'reached lock'* ]]
     done
+}
+
+@test "proxy setup rejects AAAA even with a matching A record and allows a different domain" {
+    get_server_public_ip() { echo 192.0.2.1; }
+    dig() {
+        if [[ $3 == A ]]; then
+            echo 192.0.2.1
+        else
+            echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1'
+            if [[ $3 == dual.example ]]; then
+                echo 'dual.example. 60 IN AAAA 2001:db8::1'
+            fi
+        fi
+    }
+    prompt_domain_email <<< $'dual.example\nyes\npublic.example\nOps@example.org'
+    [ "$DOMAIN" = public.example ]
+}
+
+@test "AAAA validation distinguishes an empty answer from a resolver failure" {
+    dig() { echo ';; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 2'; }
+    run check_proxy_aaaa public.example
+    [ "$status" -eq 1 ]
+    [[ "$output" == *AAAA* ]]
+    dig() { return 9; }
+    run check_proxy_aaaa public.example
+    [ "$status" -eq 1 ]
+    dig() { echo ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 3'; }
+    check_proxy_aaaa public.example
 }

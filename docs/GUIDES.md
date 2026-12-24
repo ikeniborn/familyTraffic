@@ -11,6 +11,22 @@
 
 The optional connection type for user creation is `vpn`, `proxy`, or `both`. Generated HTTPS proxy links include the selected port, including `:443` on a default proxy-only installation.
 
+## IPv4 client connections
+
+Use a server with a public IPv4 address. For the public proxy, point an A record to that address.
+Use a dedicated DNS name without AAAA records, including records reached through aliases.
+The installer checks the name during setup and before certificate acquisition.
+If the DNS query fails, restore DNS access and retry. Keep the name IPv4-only after setup.
+Clients can select IPv6 if someone later adds an AAAA record.
+
+VLESS Reality and numeric proxy links use a valid saved `SERVER_IP`.
+If the value is missing, malformed or IPv6, the CLI tries IPv4 HTTPS lookups.
+If detection fails, check the server address before issuing client profiles.
+For servers behind NAT, check that the detected address accepts incoming connections.
+TLS proxy links retain the domain for certificate validation. Local proxy links use `127.0.0.1`.
+
+This policy applies to client connections. It leaves outgoing Xray traffic, host IPv6, firewall rules and DNS provider addresses unchanged.
+
 ## Open the public website
 
 On a proxy-only installation with default ports, open `https://<domain>/`. In combined mode, the same page is available at `https://<domain>/` and `https://<domain>:8118/`. For custom ports, append the selected public port to the domain. HTTPS clients use 443 when the port is omitted.

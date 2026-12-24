@@ -71,6 +71,7 @@ VERIFICATION_ERRORS=()
 # differs between a terminal and a captured stream.
 # shellcheck source=lib/logger.sh
 source "$(dirname "${BASH_SOURCE[0]}")/logger.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # ============================================================================
 # Main Verification Function
@@ -594,8 +595,8 @@ verify_port_listening() {
     done
 
     # Check if port is accessible from outside (basic check)
-    local server_ip=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "unknown")
-    if [[ "$server_ip" != "unknown" ]]; then
+    local server_ip
+    if server_ip=$(get_server_ip); then
         log_info "Server public IP: $server_ip"
     fi
 

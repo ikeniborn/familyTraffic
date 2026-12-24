@@ -16,6 +16,7 @@
 #==============================================================================
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # Color codes for output (conditional to avoid conflicts when sourced by CLI)
 [[ -z "${RED:-}" ]] && readonly RED='\033[0;31m'
@@ -69,13 +70,8 @@ validate_dns_for_domain() {
     # Step 2: Detect server's public IP (use same sequence as wizard for consistency)
     echo "Detecting server public IP..."
     local server_ip
-    server_ip=$(curl -s -4 https://api.ipify.org || curl -s -4 https://ifconfig.me || echo "")
-
-    if [[ -z "$server_ip" ]]; then
-        echo -e "${RED}ERROR: Failed to detect server public IP${NC}" >&2
-        echo "Ensure server has internet connectivity" >&2
-        return 1
-    fi
+    server_ip=$(get_server_public_ip) || return 1
+    check_proxy_aaaa "$domain" || return 1
 
     echo "  Server IP: $server_ip"
     echo ""

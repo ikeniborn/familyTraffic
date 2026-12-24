@@ -376,7 +376,7 @@ cmd_setup() {
     secret=$(jq -r '.secrets[] | select(.type == "ee" or (.secret | startswith("ee"))) | .secret' \
         "${MTPROXY_SECRETS_JSON}" 2>/dev/null | head -1)
     local server_ip
-    server_ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[^ ]+' | head -1 || hostname -I | awk '{print $1}')
+    server_ip=$(get_server_ip) || return 1
 
     echo -e "${BLUE}Server:${NC}  ${server_ip}"
     echo -e "${BLUE}Port:${NC}    ${MTPROXY_PORT}"
