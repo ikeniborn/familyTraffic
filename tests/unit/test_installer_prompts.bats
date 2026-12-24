@@ -208,23 +208,24 @@ EOF
     [ ! -e "$DEPLOY_ROOT/.reinstall-pending" ]
 }
 
-@test "Smart DNS automatic shows the whole-server scope and never asks for sites" {
-    run saved_dialog $'2\n\n3\n192.0.2.2\nYeS\nresolver.example\n\nno'
+@test "custom DNS for all domains shows the whole-server scope and never asks for sites" {
+    run saved_dialog $'2\n\n2\n192.0.2.2\nYeS\nresolver.example\n\nno'
     [ "$status" -eq 0 ]
-    [[ "$output" == *'DNS Configuration'*'Custom DNS servers'*'Smart DNS'*'Domain routing'* ]]
-    [[ "$output" == *'Backup DNS server IP'*'DNS provider: Smart DNS'*'No backup DNS server'*'receives all external DNS queries'*'Operation cancelled'* ]]
+    [[ "$output" == *'DNS Configuration'*'1) Automatic'*'2) Custom DNS servers'*'Domain routing'*'1) All domains'*'2) Selected domains'* ]]
+    [[ "$output" != *'Smart DNS'* ]]
+    [[ "$output" == *'Backup DNS server IP'*'DNS provider: Custom DNS servers'*'No backup DNS server'*'receives all external DNS queries'*'Operation cancelled'* ]]
     [[ "$output" != *'Domains and their subdomains'* && "$output" != *'reached lock'* && "$output" != *FT_* ]]
 }
 
-@test "manual Smart DNS retries invalid fields in place and summarizes the split" {
-    run saved_dialog $'2\n\n4\n3\nlocalhost\n192.0.2.2\n192.0.2.8\n1.2.3.4\ndns.example\nbackup.example\n4\n2\n*.example\nShop.Example, app.example\nyeS'
+@test "custom DNS for selected domains retries invalid fields in place and summarizes the split" {
+    run saved_dialog $'2\n\n3\n2\nlocalhost\n192.0.2.2\n192.0.2.8\n1.2.3.4\ndns.example\nbackup.example\n4\n2\n*.example\nShop.Example, app.example\nyeS'
     [ "$status" -eq 1 ]
-    [[ "$output" == *'numeric IPv4'*'DNS name'*'Choose 1 or 2'*'wildcard'* ]]
+    [[ "$output" == *'Choose 1 or 2'*'numeric IPv4'*'DNS name'*'Choose 1 or 2'*'wildcard'* ]]
     [[ "$output" == *'192.0.2.2 (dns.example)'*'192.0.2.8 (backup.example)'*'shop.example, app.example'*'Other domains'*'reached lock'* ]]
 }
 
 @test "custom DNS retries empty, ambiguous and duplicate backup choices before asking for TLS names" {
-    run saved_dialog $'2\n\n2\n2001:db8::1\n\ny\n2001:0db8::1\n192.0.2.8\none.example\ntwo.example\nno'
+    run saved_dialog $'2\n\n2\n2001:db8::1\n\ny\n2001:0db8::1\n192.0.2.8\none.example\ntwo.example\n\nno'
     [ "$status" -eq 0 ]
     [ "$(grep -o 'Backup DNS server IP' <<<"$output" | wc -l)" -eq 4 ]
     [[ "$output" == *'different IP'*'2001:db8::1 (one.example)'*'192.0.2.8 (two.example)'* ]]
@@ -238,10 +239,10 @@ EOF
 }
 
 @test "custom DNS accepts several authenticated endpoints" {
-    run saved_dialog $'2\n\n2\n192.0.2.2, 2001:db8::1\none.example\ntwo.example\nno'
+    run saved_dialog $'2\n\n2\n192.0.2.2, 2001:db8::1\none.example\ntwo.example\n\nno'
     [ "$status" -eq 0 ]
     [[ "$output" == *'DNS provider: Custom DNS servers'*'192.0.2.2 (one.example)'*'2001:db8::1 (two.example)'* ]]
-    [[ "$output" != *'Backup DNS server IP'* && "$output" != *'Domain routing'* && "$output" != *'reached lock'* ]]
+    [[ "$output" != *'Backup DNS server IP'* && "$output" == *'Domain routing'* && "$output" != *'reached lock'* ]]
 }
 
 @test "fresh proxy and combined setup ask once and do not show loopback as a provider" {
@@ -254,9 +255,9 @@ EOF
             prompt_ssh_source() { SSH_ALLOW_FROM=""; }
             prompt_fail2ban_allowlist() { :; }
             collect_parameters
-        ' /dev/null <<< $'3\n192.0.2.2\nyes\nresolver.example\n\n'
+        ' /dev/null <<< $'2\n192.0.2.2\nyes\nresolver.example\n\n'
         [ "$status" -eq 0 ]
-        [[ "$output" == *'DNS Configuration'*'CONFIGURATION SUMMARY'*'DNS provider: Smart DNS'*'Configuration confirmed'* ]]
+        [[ "$output" == *'DNS Configuration'*'CONFIGURATION SUMMARY'*'DNS provider: Custom DNS servers'*'Configuration confirmed'* ]]
         [[ "$output" != *'127.0.0.1'* && "$output" != *'Tertiary:'* ]]
         [ "$(grep -c 'Choose DNS' <<<"$output")" -eq 1 ]
     done
@@ -271,11 +272,11 @@ EOF
     [[ $(dns_tool summary <<<"$DNS_SELECTION") == *'Automatic'* ]]
 }
 
-@test "smart routing with a shared pool address repeats without collecting sites" {
+@test "domain routing with a shared pool address repeats without collecting sites" {
     for servers in $'1.1.1.1\nYES\ncloudflare-dns.com' $'192.0.2.2\n1.1.1.1\nresolver.example\ncloudflare-dns.com'; do
-        run saved_dialog $'2\n\n3\n'"$servers"$'\n2\n1\nno'
+        run saved_dialog $'2\n\n2\n'"$servers"$'\n2\n1\nno'
         [ "$status" -eq 0 ]
-        [[ "$output" == *'separate Smart DNS address'*'DNS provider: Automatic'*'Operation cancelled'* ]]
+        [[ "$output" == *'separate DNS address'*'DNS provider: Automatic'*'Operation cancelled'* ]]
         [[ "$output" != *'Domains and their subdomains'* && "$output" != *'reached lock'* ]]
     done
 }

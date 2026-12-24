@@ -15,6 +15,17 @@ SMART = (("192.0.2.2", "resolver.example"),)
 
 
 class SelectionTest(unittest.TestCase):
+    def test_enter_preserves_legacy_smart_policies_as_custom_dns(self):
+        for domains in ((), ("protected.example",)):
+            saved = Selection("smart", SMART, domains)
+            config = dns.render_unbound(selection=saved)
+            with patch("sys.stdin", io.StringIO("\n")), patch("sys.stderr", io.StringIO()) as prompts:
+                choice = dns.prompt_selection(dns.read_config(config))
+            self.assertEqual(dns.render_unbound(selection=choice), config)
+            self.assertIn("Current: Custom DNS servers", prompts.getvalue())
+            self.assertNotIn("Smart DNS", prompts.getvalue() + choice.describe())
+            self.assertEqual("protected.example" in choice.describe(), bool(domains))
+
     def test_numeric_addresses_and_tls_authentication_names(self):
         self.assertEqual(endpoint("2001:0db8::1", "DNS.Example."), ("2001:db8::1", "dns.example"))
         for value in ("localhost", "127.1.2.3", "::1", "::ffff:127.0.0.1", "0.0.0.0", "224.1.2.3",
