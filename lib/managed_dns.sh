@@ -65,6 +65,10 @@ dns_owner() {
                     echo resolved-links
                     return 0
                 fi
+                if [[ $target == /etc/resolv.conf ]] && dns_static_ifupdown "$target" "$servers"; then
+                    echo resolved-links
+                    return 0
+                fi
                 echo 'Unsupported per-link DNS owner' >&2
                 return 1
             fi

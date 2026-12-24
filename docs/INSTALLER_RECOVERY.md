@@ -106,11 +106,9 @@ It cannot fix a TCP timeout between a client and the proxy address.
 | Choice | Where the resolver sends external queries |
 |---|---|
 | 1 — Automatic | Use the existing encrypted pool of Cloudflare, Google and Quad9. The installer reports the quickest authenticated reply during setup. [Unbound adapts to response times and timeouts](https://unbound.docs.nlnetlabs.nl/en/latest/reference/history/info-timeout-server-selection.html) during use. |
-| 2 — Custom DNS servers | Use only the servers you specify. |
-| 3 — Smart DNS, then 1 — Automatic | The provider receives **all external queries** from the shared resolver and applies its own catalog. Press Enter for this routing choice. No site list is required. |
-| 3 — Smart DNS, then 2 — Custom | Send the listed domains and their subdomains only to Smart DNS. Use the ordinary encrypted pool for other names. |
+| 2 — Custom DNS servers | Enter the provider's endpoints. Then choose which domains to send to them. |
 
-For either custom servers or Smart DNS, enter one to three distinct server IP addresses, separated by commas.
+For **Custom DNS servers**, enter one to three distinct server IP addresses, separated by commas.
 If you enter one address, add a second IP at **Backup DNS server IP** or type **yes** in any letter case to proceed without a backup.
 Enter alone repeats this question. Keeping or recovering a saved choice skips it. The summary identifies a single-server group.
 Enter the TLS certificate name from the provider for each address. Use a numeric IPv4 or IPv6 address and a DNS name.
@@ -119,9 +117,15 @@ URLs, plaintext DNS and certificates that fail authentication cannot supply a wo
 Choose independent servers that support the same policy. Unbound can use any address in the group during normal operation.
 Two IPs on one server can fail together. If only one of several servers passes verification, the installer warns that no backup is verified.
 Check the reported IP and certificate name. If all servers in a group fail, uncached queries for that group cannot resolve.
-The installer never adds a public provider to a custom or Smart DNS group.
+The installer never adds a public provider to a custom group.
 
-For custom routing, use a separate Smart DNS address. Enter domain names such as `example.org, example.net`.
+After entering the TLS names, choose **Domain routing**.
+
+1. **All domains** (Enter) sends all external queries to your provider. Use this for a provider-managed catalog.
+2. **Selected domains and subdomains** sends only matching queries to your provider. Other names use the automatic encrypted pool.
+
+Saved Smart DNS settings appear under **Custom DNS servers**. Press Enter at the provider menu to keep the endpoints and routing unchanged.
+For selected domains, use addresses outside the automatic pool. Enter names such as `example.org, example.net`.
 Include a separate domain if a site needs assets or aliases elsewhere. A rule for `example.org` covers `www.example.org` and excludes `notexample.org`.
 Use ASCII or Punycode. Omit schemes, paths and wildcards. The provider must support the requested destination.
 Keep local names private. The installer rejects rules that overlap the OpenNebula guest suffix.
@@ -248,6 +252,11 @@ The stanza must have one `dns-nameservers` line that matches the active link DNS
 The installer tests the proposed change with ifquery and backs up the file before activation.
 It replaces only the DNS line and updates the running resolver without cycling the link.
 Rollback restores the original file and the previous DNS addresses.
+
+If `/etc/resolv.conf` is a regular file and resolved reports per-link DNS, only one interface may supply DNS.
+The file must belong to root, have one hard link and contain only plain `nameserver` lines and blank lines.
+Use mode 644. The server addresses and their order must match both the global and interface lists in `resolvectl dns`.
+The installer backs up both files and sets both to loopback DNS. Rollback restores both files.
 
 If the installer reports `Unsupported per-link DNS owner` or `Review split DNS before activation`, inspect the resolver and link ownership from the current SSH session.
 
@@ -470,6 +479,7 @@ Use Netplan on the networkd base. On the NetworkManager base, set these addresse
 Restricted QEMU networking can omit DNS from its DHCP lease. The networkd test needs an existing per-link DNS setting.
 On the third image, configure ens3 in `/etc/network/interfaces` with address `10.0.2.15/24` and gateway `10.0.2.2`.
 Use the ifupdown resolved hook and one `dns-nameservers` line with two IPv4 addresses.
+On the ifupdown image, use a regular `/etc/resolv.conf` with the same two addresses in the same order.
 Keep networkd active with no matching profile for ens3. Confirm that ifquery reports `ens3=ens3` in its state output.
 Before isolation, install docker.io, docker-compose-v2, dnsutils, ufw, nftables, tcpdump, unbound, jq, fail2ban, qrencode, certbot and openssl.
 Install network-manager only on the NetworkManager base.
@@ -502,7 +512,7 @@ Prepare a separate Ubuntu 24.04 amd64 base. Install `genisoimage` on the runner.
 python3 -B tests/integration/test_opennebula_dns_vm.py -v
 ```
 
-The five provider cases exercise fresh proxy and combined installs, conversion and repeat on port 443, Smart DNS routing, reboot, context refresh, refusals and rollback.
+The five provider cases exercise fresh proxy and combined installs, conversion and repeat on port 443, per-domain routing, reboot, context refresh, refusals and rollback.
 They check package state, local names, shared cache hits, delayed replies, failover, outage retry and explicit restoration after reboot.
 Managed capture windows require encrypted traffic and zero external port 53 packets. Ordinary guest regressions cover VPN-only setup, legacy recovery and DNS rollback.
 

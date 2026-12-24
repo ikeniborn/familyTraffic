@@ -10,7 +10,8 @@ from dataclasses import dataclass
 
 TARGETS = (("1.1.1.1", "cloudflare-dns.com"),
            ("8.8.8.8", "dns.google"), ("9.9.9.9", "dns.quad9.net"))
-MODES = {"automatic": "Automatic", "custom": "Custom DNS servers", "smart": "Smart DNS"}
+# Keep the stored "smart" value for existing policies and per-domain forwarding.
+MODES = {"automatic": "Automatic", "custom": "Custom DNS servers", "smart": "Custom DNS servers"}
 
 
 def valid_domain(name, min_labels=2):
@@ -101,12 +102,10 @@ class Selection:
         if len(self.servers) == 1:
             lines.append("    No backup DNS server for this group.")
         if self.domains:
-            lines.append("    Smart DNS for these domains and subdomains: " + ", ".join(self.domains))
+            lines.append("    Custom DNS for these domains and subdomains: " + ", ".join(self.domains))
             lines.append("    Other domains use automatic encrypted DNS.")
-        elif self.mode == "smart":
-            lines.append("    Automatic routing. The provider receives all external DNS queries from this server.")
-        elif self.mode == "custom":
-            lines.append("    Only these servers receive external DNS queries for the whole host.")
+        elif self.servers:
+            lines.append("    The provider receives all external DNS queries from this server.")
         return "\n".join(lines)
 
 
@@ -149,23 +148,18 @@ def prompt_addresses():
 
 def check_separate(ips):
     if any(ip in ips for ip, _ in TARGETS):
-        raise ValueError("Use a separate Smart DNS address for custom routing.")
+        raise ValueError("Use a separate DNS address for selected domains.")
 
 
 def prompt_selection(saved):
     def choice(text):
-        if text not in ("", "1", "2", "3"):
-            raise ValueError("Choose 1, 2 or 3.")
-        return text
-
-    def route(text):
         if text not in ("", "1", "2"):
             raise ValueError("Choose 1 or 2.")
         return text
 
     while True:
         print("\nDNS Configuration (whole server)", file=sys.stderr)
-        print("  1) Automatic (recommended)\n  2) Custom DNS servers\n  3) Smart DNS", file=sys.stderr)
+        print("  1) Automatic (recommended)\n  2) Custom DNS servers", file=sys.stderr)
         if saved:
             print("  Current: " + MODES[saved.mode], file=sys.stderr)
         number = ask("Choose DNS [Enter to keep current]: " if saved else "Choose DNS [1]: ", choice)
@@ -176,11 +170,9 @@ def prompt_selection(saved):
         print("Use DNS over TLS on port 853. Choose two independent servers for redundancy.", file=sys.stderr)
         ips = prompt_addresses()
         servers = tuple((ip, ask(f"TLS certificate name for {ip}: ", domain_name)) for ip in ips)
-        if number == "2":
+        print("Domain routing\n  1) All domains (default)\n  2) Selected domains and subdomains", file=sys.stderr)
+        if ask("Choose routing [1]: ", choice) != "2":
             return Selection("custom", servers)
-        print("Domain routing\n  1) Automatic (provider decides)\n  2) Custom (choose domains)", file=sys.stderr)
-        if ask("Choose routing [1]: ", route) != "2":
-            return Selection("smart", servers)
         try:
             check_separate(ips)
         except ValueError as error:

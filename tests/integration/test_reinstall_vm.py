@@ -32,6 +32,7 @@ jq -e '.phase == "restored"' /var/backups/familytraffic/*/state.json
             profile = r"""
 resolvectl dns ens3
 readlink -f /etc/resolv.conf
+if [[ ! -L /etc/resolv.conf ]]; then sha256sum /etc/resolv.conf; fi
 if [[ -f /etc/network/interfaces ]]; then sha256sum /etc/network/interfaces; fi
 if systemctl is-active --quiet NetworkManager; then
     nmcli -g ipv4.dns,ipv6.dns,ipv4.ignore-auto-dns,ipv6.ignore-auto-dns connection show netplan-ens3

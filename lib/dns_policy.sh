@@ -68,7 +68,11 @@ dns_ifupdown_edit() {
 dns_link_profiles() {
     local list line dev servers file dropin info found=0
     local link='^Link [0-9]+ \(([a-zA-Z0-9_][a-zA-Z0-9_.-]*)\):[[:space:]]+([0-9a-fA-F.: ]+)$'
-    list=$(LC_ALL=C resolvectl dns) || return 1
+    if (( $# )); then
+        list=$1
+    else
+        list=$(LC_ALL=C resolvectl dns) || return 1
+    fi
     while IFS= read -r line; do
         [[ $line == Global:* || $line =~ ^Link.*\):[[:space:]]*$ ]] && continue
         [[ $line =~ $link ]] || { echo 'Unsupported resolver address or interface name' >&2; return 1; }
@@ -114,6 +118,20 @@ dns_link_profiles() {
         found=1
     done <<< "$list"
     [[ $found == 1 ]]
+}
+
+# A static resolv.conf can mirror the same DNS that ifupdown supplies to resolved.
+dns_static_ifupdown() {
+    local file=$1 list=$2 profile servers
+    [[ ! -L $file && $(stat -c '%u:%h:%a' "$file") =~ ^0:1:[46][04][04]$ ]] || return 1
+    profile=$(dns_link_profiles "$list") || return 1
+    [[ $profile != *$'\n'* && $profile == *'|ifupdown|/etc/network/interfaces|'* ]] || return 1
+    servers=$(awk '
+        NF == 0 {next}
+        $1 != "nameserver" || NF != 2 {exit 1}
+        {printf "%s%s", sep, $2; sep=" "}
+    ' "$file") || return 1
+    [[ -n $servers && $servers == "${profile##*|}" && $(grep '^Global:' <<<"$list") == "Global: $servers" ]]
 }
 
 dns_profiles() {
