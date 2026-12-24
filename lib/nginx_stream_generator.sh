@@ -277,7 +277,7 @@ cat <<CLOAK_BLOCK
     # Do NOT open port 4443 in UFW — this is loopback-only.
     # -------------------------------------------------------------------------
     server {
-        listen 4443 ssl;
+        listen 127.0.0.1:4443 ssl;
         server_name ${cert_domain};
         ssl_certificate     ${cert_path}/fullchain.pem;
         ssl_certificate_key ${cert_path}/privkey.pem;

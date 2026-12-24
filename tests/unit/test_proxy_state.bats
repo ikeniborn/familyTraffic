@@ -70,7 +70,7 @@ setup() {
     sed -n '/^http {/,$p' "$BATS_TEST_TMPDIR/false.conf" > "$BATS_TEST_TMPDIR/http-false"
     cmp "$BATS_TEST_TMPDIR/http-true" "$BATS_TEST_TMPDIR/http-false"
     grep -q ws.example.com "$BATS_TEST_TMPDIR/http-true"
-    grep -q 'listen 4443 ssl;' "$BATS_TEST_TMPDIR/http-true"
+    grep -Fq 'listen 127.0.0.1:4443 ssl;' "$BATS_TEST_TMPDIR/http-true"
 }
 
 @test "transport regeneration preserves inode state files and explicit false" {
@@ -128,9 +128,8 @@ setup() {
 }
 
 @test "client export retains explicit mode without persisted settings" {
-    source <(sed -n '/^export_all_proxy_configs()/,/^}/p' "$PROJECT_ROOT/lib/user_management.sh")
-    USER_MANAGEMENT_LIB_DIR="$PROJECT_ROOT/lib"
     ENV_FILE="$state" CLIENTS_DIR="$BATS_TEST_TMPDIR/clients"
+    source "$PROJECT_ROOT/lib/user_management.sh"
     PROXY_NOTLS_ENABLED=true
     log_info() { :; }
     log_success() { :; }

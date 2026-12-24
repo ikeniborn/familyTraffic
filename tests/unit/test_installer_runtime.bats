@@ -160,3 +160,20 @@ setup() {
     [ "$(stat -c %i "$dst")" = "$inode" ]
     [ "$(cat "$dst")" = updated ]
 }
+
+@test "installation writes only a verified IPv4 address and preserves the file on failure" {
+    ENV_FILE="$BATS_TEST_TMPDIR/.env"
+    GHCR_IMAGE=example.test/service
+    source lib/proxy_security.sh
+    source lib/orchestrator.sh
+    REALITY_DEST=example.test REALITY_DEST_PORT=443 VLESS_PORT=8443 DOCKER_SUBNET=172.20.0.0/16
+    echo 'SERVER_IP=2001:db8::1' > "$ENV_FILE"
+    curl() { echo '<html>unavailable</html>'; }
+    run create_env_file
+    [ "$status" -ne 0 ]
+    [[ $output == *IPv4* ]]
+    [ "$(cat "$ENV_FILE")" = 'SERVER_IP=2001:db8::1' ]
+    curl() { [[ " $* " == *' -4 '* ]] && echo 192.0.2.10; }
+    create_env_file
+    [ "$(grep '^SERVER_IP=' "$ENV_FILE")" = SERVER_IP=192.0.2.10 ]
+}

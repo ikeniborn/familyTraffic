@@ -283,6 +283,11 @@ cmd_setup() {
         fi
     done
 
+    local server_ip bind_ip
+    server_ip=$(get_server_ip) || return 1
+    bind_ip=$(mtg_bind_ipv4 "$server_ip") || return 1
+    mtg_ufw_allow check || return 1
+
     # Ensure config dir and secrets.json are initialized
     if ! mtproxy_init; then
         log_error "Failed to initialize MTProxy directory structure"
@@ -337,31 +342,27 @@ cmd_setup() {
 
     # Step 1: Generate mtg.toml
     log_info "Step 1/5: Generating mtg.toml..."
-    if ! generate_mtg_toml "$domain"; then
+    if ! generate_mtg_toml "$domain" "$bind_ip"; then
         log_error "Failed to generate mtg.toml"
         return 1
     fi
 
-    # Step 2: Open UFW port 2053
-    log_info "Step 2/5: Configuring UFW..."
-    if ! mtg_ufw_allow; then
-        log_warning "UFW configuration failed (non-fatal) — open port 2053 manually if needed"
-    fi
-
-    # Step 3: Regenerate nginx.conf with cloak-port 4443
-    log_info "Step 3/5: Updating nginx.conf (cloak-port 4443)..."
+    log_info "Step 2/5: Updating nginx.conf (cloak-port 4443)..."
     if ! _regen_nginx "true"; then
         log_error "Failed to update nginx.conf"
         return 1
     fi
 
-    # Step 4: Enable mtg autostart + start immediately
-    log_info "Step 4/5: Enabling mtg (autostart=true on container restarts)..."
+    log_info "Step 3/5: Enabling mtg (autostart=true on container restarts)..."
     if ! mtg_supervisord_enable; then
         log_error "Failed to enable mtg"
         log_info "Check logs: familytraffic-mtproxy logs"
         return 1
     fi
+
+    # Only open access after verifying the new listener.
+    log_info "Step 4/5: Configuring UFW..."
+    mtg_ufw_allow || return 1
 
     # Step 5: Show connection info
     log_info "Step 5/5: MTProxy active"
@@ -375,9 +376,6 @@ cmd_setup() {
     local secret
     secret=$(jq -r '.secrets[] | select(.type == "ee" or (.secret | startswith("ee"))) | .secret' \
         "${MTPROXY_SECRETS_JSON}" 2>/dev/null | head -1)
-    local server_ip
-    server_ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[^ ]+' | head -1 || hostname -I | awk '{print $1}')
-
     echo -e "${BLUE}Server:${NC}  ${server_ip}"
     echo -e "${BLUE}Port:${NC}    ${MTPROXY_PORT}"
     echo -e "${BLUE}Secret:${NC}  ${secret}"
@@ -507,6 +505,10 @@ cmd_add_secret() {
         fi
     fi
 
+    local bind_ip=""
+    if [[ -f $MTG_CONFIG_FILE && $secret_type == ee ]]; then
+        bind_ip=$(mtg_config_ipv4 "$MTG_CONFIG_FILE") || return 1
+    fi
     log_info "Generating MTProxy secret..."
     log_info "  Type: ${secret_type}"
     [[ -n "$domain" ]] && log_info "  Domain: ${domain}"
@@ -548,7 +550,7 @@ cmd_add_secret() {
         local masquerade_domain="${domain:-$(_get_cert_domain)}"
         if [[ -n "$masquerade_domain" ]]; then
             log_info "Updating mtg.toml with new ee-secret..."
-            if generate_mtg_toml "$masquerade_domain"; then
+            if generate_mtg_toml "$masquerade_domain" "$bind_ip"; then
                 # Restart mtg if it's running
                 if mtproxy_is_running; then
                     log_info "Restarting mtg to apply new secret..."
@@ -583,6 +585,10 @@ cmd_remove_secret() {
         return 1
     fi
 
+    local bind_ip=""
+    if [[ -f $MTG_CONFIG_FILE ]]; then
+        bind_ip=$(mtg_config_ipv4 "$MTG_CONFIG_FILE") || return 1
+    fi
     log_info "Removing secret: ${identifier}"
 
     if ! remove_secret_from_db "$identifier"; then
@@ -604,7 +610,7 @@ cmd_remove_secret() {
         masquerade_domain=$(_get_cert_domain)
         if [[ -n "$masquerade_domain" ]]; then
             log_info "Updating mtg.toml after secret removal..."
-            if generate_mtg_toml "$masquerade_domain" 2>/dev/null; then
+            if generate_mtg_toml "$masquerade_domain" "$bind_ip" 2>/dev/null; then
                 if mtproxy_is_running; then
                     log_info "Restarting mtg to apply changes..."
                     mtg_supervisord_restart || log_warning "Failed to restart mtg (apply manually)"

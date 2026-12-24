@@ -55,6 +55,7 @@ validate_ip() {
 
     if [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         local octet
+        local -a octets
         IFS='.' read -ra octets <<< "$addr"
         for octet in "${octets[@]}"; do
             [[ "$octet" -gt 255 ]] && return 1
@@ -69,4 +70,54 @@ validate_ip() {
     fi
 
     return 1
+}
+
+# A client endpoint must be a single dotted-decimal IPv4 address, never a CIDR.
+is_server_ipv4() {
+    [[ $1 =~ ^[1-9][0-9]{0,2}(\.(0|[1-9][0-9]{0,2})){3}$ ]] &&
+        [[ ${1%%.*} != 127 && ${1%%.*} -lt 224 ]] && validate_ip "$1"
+}
+
+get_server_public_ip() {
+    local service ip
+    for service in https://ifconfig.me/ip https://icanhazip.com https://api.ipify.org; do
+        if ip=$(curl -4 -fsS --max-time 5 "$service" 2>/dev/null) && is_server_ipv4 "$ip"; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    done
+    echo 'Cannot detect a valid server IPv4 address. Check IPv4 connectivity and SERVER_IP.' >&2
+    return 1
+}
+
+get_server_ip() {
+    resolve_server_ipv4 "${ENV_FILE:-${VLESS_HOME:-/opt/familytraffic}/.env}"
+}
+
+resolve_server_ipv4() {
+    local file=$1 ip
+    if [[ -f $file ]]; then
+        ip=$(sed -n 's/^SERVER_IP=//p' "$file") || return 1
+        if is_server_ipv4 "$ip"; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    fi
+    get_server_public_ip
+}
+
+# dig can exit successfully on SERVFAIL. Require a successful DNS response.
+check_proxy_aaaa() {
+    local answer
+    local -a resolver=()
+    if [[ ${FT_MANAGED_DNS:-0} == 1 ]]; then resolver=(@127.0.0.1); fi
+    if ! answer=$(dig +noall -q "$1" -t AAAA +comments +answer +time=4 +tries=1 "${resolver[@]}") ||
+            [[ $answer != *'status: NOERROR,'* ]]; then
+        echo "Cannot verify AAAA records for $1. Check DNS and retry." >&2
+        return 1
+    fi
+    if awk '$4 == "AAAA" {found=1} END {exit !found}' <<< "$answer"; then
+        echo "The proxy listens on IPv4 only. $1 has an AAAA record. Use a name with only an A record." >&2
+        return 1
+    fi
 }

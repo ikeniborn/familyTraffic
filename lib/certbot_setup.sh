@@ -22,6 +22,8 @@
 [[ -z "${YELLOW:-}" ]] && readonly YELLOW='\033[1;33m'
 [[ -z "${NC:-}" ]] && readonly NC='\033[0m' # No Color
 
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
 # Source certificate manager for combined.pem creation (v4.3)
 CERT_MANAGER_PATH="$(dirname "${BASH_SOURCE[0]}")/certificate_manager.sh"
 if [[ -f "$CERT_MANAGER_PATH" ]]; then
@@ -59,6 +61,8 @@ validate_domain_dns() {
         apt update -qq
         apt install -y dnsutils
     fi
+
+    check_proxy_aaaa "$domain" || return 1
 
     # Get DNS A record using dig
     echo "Querying DNS for $domain..."

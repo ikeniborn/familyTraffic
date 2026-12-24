@@ -221,7 +221,8 @@ test_05_mtg_start_and_port_2053() {
 
     # Check port 2053 is listening
     local port_open=0
-    if docker exec familytraffic ss -tulnp 2>/dev/null | grep -q ':2053'; then
+    if ss -4 -H -ltn 'sport = :2053' | awk '$4 !~ /^0\.0\.0\.0:/ {found=1} END{exit !found}' &&
+        [[ -z $(ss -6 -H -ltn 'sport = :2053') ]]; then
         port_open=1
     fi
 
@@ -306,7 +307,7 @@ test_08_ufw_rule_2053_after_setup() {
     fi
 
     ((++TESTS_RUN))
-    if ufw status 2>/dev/null | grep -q "2053/tcp.*ALLOW"; then
+    if LC_ALL=C ufw status 2>/dev/null | grep -Eq '^2053/tcp +ALLOW +Anywhere'; then
         echo -e "  ${GREEN}✓${NC} UFW ALLOW 2053/tcp rule exists"
         ((++TESTS_PASSED))
     else

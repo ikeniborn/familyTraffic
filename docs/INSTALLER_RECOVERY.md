@@ -29,6 +29,28 @@ To enable managed DNS on an existing HTTPS proxy and keep port 443, follow these
 5. At **Reinstall?**, type **yes** and press Enter. Enter alone cancels the operation.
 6. Wait for **Deployment verified**. Check the final endpoint and keep the backup path.
 
+Before reinstalling a public proxy, check that its domain has an A record and no AAAA records.
+Reinstall stops before activation if it finds an AAAA record or cannot verify the DNS response.
+For VPN or numeric proxy connections, reinstall validates `SERVER_IP` in the staged settings.
+If needed, it detects a replacement over IPv4. A failed lookup leaves the active files unchanged.
+Recovery and backup restoration retain their existing DNS policy.
+
+For an older MTProxy installation, use **Reinstall** or repeat MTProxy setup with the original fake domain.
+Reinstall migrates the generated wildcard binding in the staged configuration. It preserves the secret and managed DNS settings.
+Check the IPv4 forwarding rule behind NAT. If the local address changes, repeat MTProxy setup.
+Update wildcard configurations before starting or restarting mtg or rotating secrets through the CLI.
+Restoring an old backup can restore the wildcard binding. Check the listener and UFW rules after recovery.
+
+For an existing profile with a broken numeric address, check `SERVER_IP` in `/opt/familytraffic/.env`.
+Set it to the correct reachable IPv4 address or use **Reinstall** to replace an invalid value.
+Regenerate the affected profile and import it again on the device. Replace `alice` with the account name.
+
+```bash
+sudo familytraffic regenerate alice
+```
+
+Regeneration does not rewrite `.env`. If QR generation is unavailable, use the new URI and discard old QR images.
+
 Fresh setup and reinstall use the same service names and summary format. Reinstall keeps the saved accounts and skips disabled ports.
 An invalid number repeats the port prompt in a terminal. Reserved, duplicate or busy ports still stop the operation before activation.
 If you change port 443 to 9443, the review shows `HTTPS: proxy.example:9443 (was 443)`.

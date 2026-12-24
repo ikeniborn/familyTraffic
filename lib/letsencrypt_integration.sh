@@ -30,6 +30,7 @@
 # ==============================================================================
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # ==============================================================================
 # Configuration
@@ -391,12 +392,8 @@ validate_dns_for_domain() {
 
     # Get server's public IP
     local server_ip
-    server_ip=$(curl -s ifconfig.me 2>/dev/null || curl -s icanhazip.com 2>/dev/null || echo "")
-
-    if [[ -z "$server_ip" ]]; then
-        echo "Error: Failed to determine server IP" >&2
-        return 1
-    fi
+    server_ip=$(get_server_public_ip) || return 1
+    check_proxy_aaaa "$domain" || return 1
 
     # Resolve domain (v5.25: use auto-detected DNS or fallback to Google DNS)
     local domain_ip
