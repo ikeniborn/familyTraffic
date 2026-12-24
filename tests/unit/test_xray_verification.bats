@@ -91,3 +91,13 @@ ENV
     run check_fresh_install
     [ "$status" -eq 1 ]
 }
+
+@test "fresh verification propagates a missing IPv4 grant or listener" {
+    verify_ufw_rules() { return 1; }
+    run check_fresh_install
+    [ "$status" -ne 0 ]
+    verify_ufw_rules() { :; }
+    verify_port_listening() { return 1; }
+    run check_fresh_install
+    [ "$status" -ne 0 ]
+}

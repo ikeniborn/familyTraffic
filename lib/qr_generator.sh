@@ -26,7 +26,6 @@
 # Dependencies:
 #   - qrencode (QR code generation)
 #   - jq (JSON processing)
-#   - curl (IP detection)
 #
 # Author: Claude Code Agent
 # Date: 2025-10-02
@@ -66,6 +65,7 @@ set -euo pipefail
 # differs between a terminal and a captured stream.
 # shellcheck source=lib/logger.sh
 source "$(dirname "${BASH_SOURCE[0]}")/logger.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # ============================================================================
 # TASK-7.5: VLESS URI Validation
@@ -77,6 +77,13 @@ validate_vless_uri() {
     # Basic format check
     if ! [[ "$uri" =~ ^vless:// ]]; then
         log_error "Invalid URI: Must start with 'vless://'"
+        return 1
+    fi
+
+    local authority=${uri#*@}
+    authority=${authority%%\?*}
+    if [[ $authority == *:*:* ]] || { [[ $uri == *security=reality* ]] && ! is_server_ipv4 "${authority%:*}"; }; then
+        log_error "Invalid server address. Regenerate the client profile with IPv4."
         return 1
     fi
 
@@ -116,15 +123,16 @@ validate_vless_uri() {
 get_server_info() {
     local -n info_array=$1  # nameref for associative array
 
-    # Get server IP
-    if declare -F get_server_ip >/dev/null; then
-        info_array[server_ip]=$(get_server_ip)
+    # Use the same endpoint as the QR code, including a custom port.
+    if [[ -n ${2:-} ]]; then
+        local authority=${2#*@}
+        authority=${authority%%\?*}
+        info_array[server_ip]=${authority%:*}
+        info_array[server_port]=${authority##*:}
     else
-        info_array[server_ip]=$(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo "SERVER_IP")
+        info_array[server_ip]=$(get_server_ip) || return 1
+        info_array[server_port]=${FT_VLESS_PUBLIC_PORT:-443}
     fi
-
-    # Get port
-    info_array[server_port]="${FT_VLESS_PUBLIC_PORT:-443}"
 
     # Get public key
     if [[ -f "${KEYS_DIR}/public.key" ]]; then
@@ -227,7 +235,7 @@ display_connection_info() {
 
     # Get server information
     declare -A server_info
-    get_server_info server_info
+    get_server_info server_info "$uri"
 
     echo ""
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
@@ -268,6 +276,9 @@ export_connection_config() {
     mkdir -p "$output_dir"
     chmod 700 "$output_dir"
 
+    declare -A server_info
+    get_server_info server_info "$uri"
+
     # 1. Save VLESS URI
     local uri_file="${output_dir}/vless_uri.txt"
     echo "$uri" > "$uri_file"
@@ -285,10 +296,6 @@ export_connection_config() {
         echo "UUID:       $uuid"
         echo "Created:    $(date -Iseconds)"
         echo ""
-
-        # Get server info
-        declare -A server_info
-        get_server_info server_info
 
         echo "Server:     ${server_info[server_ip]}:${server_info[server_port]}"
         echo "Protocol:   VLESS + Reality"
@@ -330,8 +337,6 @@ export_connection_config() {
 
     # 3. Save JSON config (machine-readable)
     local json_file="${output_dir}/config.json"
-    declare -A server_info
-    get_server_info server_info
 
     jq -n \
         --arg username "$username" \
@@ -447,7 +452,8 @@ show_qr_code() {
 
     # Read URI
     local uri
-    uri=$(cat "$uri_file")
+    uri=$(cat "$uri_file") || return 1
+    validate_vless_uri "$uri" || return 1
 
     # Display QR code
     display_qr_ansi "$uri" "$username"

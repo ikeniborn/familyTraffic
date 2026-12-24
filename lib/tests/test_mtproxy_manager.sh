@@ -54,6 +54,8 @@ setup_test_environment() {
     export MTPROXY_SECRETS_JSON="${TEST_ROOT}/config/mtproxy/secrets.json"
     export MTPROXY_PORT="2053"
     export MTG_CLOAK_PORT="4443"
+    echo 'SERVER_IP=192.0.2.9' > "$TEST_ROOT/.env"
+    ip() { echo '2: eth0 inet 192.0.2.9/24 scope global eth0'; }
 
     # Source mtproxy_manager.sh (suppress output — sourcing produces no user-visible init)
     if [[ -f "${PROJECT_LIB}/mtproxy_manager.sh" ]]; then
@@ -226,7 +228,7 @@ test_02_toml_bind_to_uses_mtproxy_port() {
 
     generate_mtg_toml "proxy.example.com" >/dev/null 2>&1
 
-    assert_contains "${MTG_CONFIG_FILE}" 'bind-to = "0\.0\.0\.0:2053"' "bind-to contains port 2053"
+    assert_contains "${MTG_CONFIG_FILE}" 'bind-to = "192\.0\.2\.9:2053"' "bind-to uses local IPv4 and port 2053"
 
     echo ""
 }
@@ -315,8 +317,7 @@ test_08_error_empty_domain() {
     clean_toml
     create_secrets_json "ee1234567890abcdef1234567890abcdef" "ee"
 
-    # No domain argument AND no .env file with DOMAIN=
-    rm -f "${VLESS_HOME}/.env"
+    # Keep SERVER_IP for subsequent tests. The file has no DOMAIN.
 
     local exit_code=0
     generate_mtg_toml "" >/dev/null 2>&1 || exit_code=$?

@@ -11,6 +11,31 @@
 
 The optional connection type for user creation is `vpn`, `proxy`, or `both`. Generated HTTPS proxy links include the selected port, including `:443` on a default proxy-only installation.
 
+## IPv4 client connections
+
+Use a server with a public IPv4 address. For the public proxy, point an A record to that address.
+Use a dedicated DNS name without AAAA records, including records reached through aliases.
+The installer checks the name during setup and before certificate acquisition.
+If the DNS query fails, restore DNS access and retry. Keep the name IPv4-only after setup.
+Clients can select IPv6 if someone later adds an AAAA record.
+
+VLESS Reality and numeric proxy links use a valid saved `SERVER_IP`.
+If the value is missing, malformed or IPv6, the CLI tries IPv4 HTTPS lookups.
+If detection fails, check the server address before issuing client profiles.
+For servers behind NAT, check that the detected address accepts incoming connections.
+TLS proxy links retain the domain for certificate validation. Local proxy links use `127.0.0.1`.
+
+MTProxy advertises the public IPv4 in Telegram links. Setup binds mtg to that address when it belongs to the host.
+Behind NAT, it selects the single IPv4 address on the default interface. Forward the public TCP port to this address.
+If the choice is ambiguous, setup stops. Check the addresses and default route before retrying.
+The internal nginx listener on TCP 4443 uses `127.0.0.1`. Keep that port closed externally.
+
+On an active UFW firewall, setup adds an IPv4-only rule for MTProxy when needed.
+Existing IPv6 rules stay in place. Review custom restrictions before setup.
+An IPv6-only grant cannot satisfy IPv4 verification for an authenticated proxy.
+The proxy Fail2ban jail covers HTTP and SOCKS authentication failures. It does not cover MTProxy or VLESS.
+Keep IPv6 protection for other services. This policy preserves outgoing Xray traffic, host IPv6 and DNS provider addresses.
+
 ## Open the public website
 
 On a proxy-only installation with default ports, open `https://<domain>/`. In combined mode, the same page is available at `https://<domain>/` and `https://<domain>:8118/`. For custom ports, append the selected public port to the domain. HTTPS clients use 443 when the port is omitted.

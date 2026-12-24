@@ -85,7 +85,7 @@ sudo ./install.sh
 **Детальная инструкция:** [docs/GUIDES.md](docs/GUIDES.md)
 
 Run the installer again in a terminal to recover saved settings or change enabled ports and proxy DNS.
-Proxy and combined modes offer [Automatic, Custom DNS servers and Smart DNS](docs/INSTALLER_RECOVERY.md#choose-dns-for-the-whole-server).
+Proxy and combined modes offer [Automatic or Custom DNS servers](docs/INSTALLER_RECOVERY.md#choose-dns-for-the-whole-server). Custom servers can handle all domains or only selected ones.
 The choice applies to the whole server. External DNS on port 53 stays blocked. Reinstallation keeps the saved choice by default.
 Review the [installer and recovery guide](docs/INSTALLER_RECOVERY.md) before confirming a change.
 

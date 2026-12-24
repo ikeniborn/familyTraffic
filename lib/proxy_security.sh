@@ -177,10 +177,10 @@ _proxy_firewall_changes() {
     status_text=$(LC_ALL=C ufw status numbered) || return 1
     [[ "$status_text" == *'Status: active'* ]] || { echo 'UFW must be active' >&2; return 1; }
     local -a changes=()
-    local managed found portion overlaps
+    local managed found found_v6 portion overlaps
     local -a portions
     for port in ${ports//,/ }; do
-        managed=false found=false
+        managed=false found=false found_v6=false
         while IFS= read -r line; do
             normalized=$(printf '%s\n' "$line" | sed -E 's/^\[[[:space:]]*[0-9]+\][[:space:]]*//; s/ \(v6\)//g')
             read -r rule_port action direction origin comment <<< "$normalized"
@@ -209,9 +209,17 @@ _proxy_firewall_changes() {
                 '# FamilyTraffic proxy auth'|'# VLESS SOCKS5 Proxy (rate-limited)'|'# VLESS HTTP Proxy (rate-limited)'|'# VLESS SOCKS5 Proxy no-TLS (rate-limited)'|'# VLESS HTTP Proxy no-TLS (rate-limited)') ;;
                 *) echo "Unrecognized UFW rule for proxy port $port" >&2; return 1 ;;
             esac
-            found=true
+            if [[ $line =~ /tcp[[:space:]]+\(v6\) ]]; then
+                found_v6=true
+            else
+                found=true
+            fi
             [[ "$action" == LIMIT ]] && managed=true
         done <<< "$status_text"
+        if [[ $found == false && $found_v6 == true ]]; then
+            echo "Missing IPv4 UFW grant for proxy port $port. Review the IPv6-only policy." >&2
+            return 1
+        fi
         if [[ "$found" == false || "$managed" == true ]]; then changes+=("$port"); fi
     done
     if ((${#changes[@]})); then printf '%s\n' "${changes[@]}"; fi

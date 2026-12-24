@@ -73,7 +73,7 @@ def render_unbound(ipv6=False, *, supports_discard_timeout=False, local_suffix=N
     if local_suffix:
         suffix = local_suffix.lower()
         if any(within(site, suffix) or within(suffix, site) for site in policy.domains):
-            raise ValueError("A Smart DNS domain overlaps the local DNS suffix.")
+            raise ValueError("A selected domain overlaps the local DNS suffix.")
         if within("example.org", suffix) or within("example.com", suffix):
             raise ValueError("The local DNS suffix conflicts with the health check.")
     address = "127.0.0.1" if local_suffix is None else "127.0.0.2"
@@ -229,7 +229,7 @@ def available(name, targets=TARGETS, *, route_only=False, measure=False):
 
 
 def other_group(policy):
-    # If the service check itself belongs to Smart DNS, check the root NS via the ordinary pool.
+    # If the service check belongs to a selected domain, check the root NS via the ordinary pool.
     return "." if policy.targets("example.org") == policy.servers else policy.domains[0]
 
 

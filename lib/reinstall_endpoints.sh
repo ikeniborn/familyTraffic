@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 source "$(dirname "${BASH_SOURCE[0]}")/reinstall.sh"
+source "$REINSTALL_LIB/common.sh"
 source "$REINSTALL_LIB/nginx_stream_generator.sh"
 source "$REINSTALL_LIB/../scripts/familytraffic-security"
 
@@ -12,6 +13,9 @@ stage_endpoints() (
     cp "$root/config/xray_config.json" "$stage/config/" || return 1
     [[ -z $FT_HTTP_PLAIN_PORT ]] || notls=true
     domain=$(sed -n 's/^DOMAIN=//p' "$root/.env")
+    if [[ ${OPERATION:-} == reinstall && $FT_SERVICE_MODE != vpn && -n $domain ]]; then
+        check_proxy_aaaa "$domain" || return 1
+    fi
     render_proxy_listeners "/etc/letsencrypt/live/$domain" "$notls" >"$stage/proxy-listeners.conf" || return 1
     python3 -B - "$REINSTALL_LIB" "$root" "$stage" <<'PY' || return 1
 import json, os, re, sys
@@ -51,6 +55,12 @@ PY
         export SECURITY_ROOT=$stage SECURITY_LIB=$REINSTALL_LIB SECURITY_XRAY=$stage/config/xray_config.json
         security_stage_nginx "$stage/config/nginx/nginx.conf" "$stage/config/nginx/nginx.conf" "$notls" || return 1
     fi
+    if [[ ${OPERATION:-} == reinstall && ( $FT_SERVICE_MODE != proxy || -z $domain || -f $root/config/mtproxy/mtg.toml ) ]]; then
+        local server_ip
+        server_ip=$(resolve_server_ipv4 "$stage/.env") || return 1
+        sed -i '/^SERVER_IP=/d' "$stage/.env" || return 1
+        printf 'SERVER_IP=%s\n' "$server_ip" >> "$stage/.env" || return 1
+    fi
     # The child expands its own variables after loading the staged settings.
     # shellcheck disable=SC2016
     env VLESS_HOME="$root" ENV_FILE="$stage/.env" USERS_JSON="$stage/data/users.json" \
@@ -62,6 +72,23 @@ PY
                 regenerate_configs "$name" >/dev/null || exit 1
             done
         ' _ "$REINSTALL_LIB"
+)
+
+stage_mtg_ipv4() (
+    local root=$1 stage=$2 config=$2/mtg.toml bind_ip public
+    [[ -f $root/config/mtproxy/mtg.toml ]] || return 0
+    source "$REINSTALL_LIB/mtproxy_manager.sh" >/dev/null || return 1
+    # Managed DNS may already have staged a replacement resolver.
+    if [[ ! -f $config ]]; then
+        install -m 600 "$root/config/mtproxy/mtg.toml" "$config" || return 1
+    fi
+    if sed '/^[[:space:]]*\[/,$d' "$config" | grep -Fxq "bind-to = \"0.0.0.0:$MTPROXY_PORT\""; then
+        public=$(resolve_server_ipv4 "$stage/.env") || return 1
+        bind_ip=$(mtg_bind_ipv4 "$public") || return 1
+        sed -i '1,/^[[:space:]]*\[/s/^bind-to = "0\.0\.0\.0:/bind-to = "'"$bind_ip"':/' "$config" || return 1
+    fi
+    mtg_config_ipv4 "$config" >/dev/null || return 1
+    sed -i -E 's/^( +)listen 4443 ssl;$/\1listen 127.0.0.1:4443 ssl;/' "$stage/config/nginx/nginx.conf"
 )
 
 validate_staged_endpoints() {
@@ -127,7 +154,7 @@ verify_selected_listeners() {
         failed=false
         for key in "${ENDPOINT_KEYS[@]}"; do
             port=${!key}
-            [[ -z $port ]] || ss -H -ltn "sport = :$port" | grep -q . || failed=true
+            [[ -z $port ]] || ss -4 -H -ltn "sport = :$port" | grep -q . || failed=true
         done
         [[ $failed == false ]] && return 0
         sleep 1

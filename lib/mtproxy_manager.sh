@@ -47,6 +47,7 @@
 # ============================================================================
 
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # ============================================================================
 # Global Variables
@@ -410,54 +411,6 @@ mtproxy_is_running() {
 }
 
 # ============================================================================
-# FUNCTION: get_server_ip (v6.1)
-# ============================================================================
-# Description: Get server's public IP address
-#
-# Parameters:
-#   None
-#
-# Returns:
-#   Stdout: IP address
-#   Exit: 0 on success, 1 on failure
-#
-# Example:
-#   server_ip=$(get_server_ip)
-# ============================================================================
-get_server_ip() {
-    local ip=""
-
-    # Method 1: Try ip route (most reliable for VPS)
-    if command -v ip &>/dev/null; then
-        ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[^ ]+' | head -1)
-    fi
-
-    # Method 2: Try hostname -I (fallback)
-    if [[ -z "$ip" ]] && command -v hostname &>/dev/null; then
-        ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    fi
-
-    # Method 3: Try external IP detection (last resort)
-    if [[ -z "$ip" ]]; then
-        # Try multiple services for reliability
-        for service in "ifconfig.me" "icanhazip.com" "ipinfo.io/ip"; do
-            ip=$(curl -s --max-time 5 "https://${service}" 2>/dev/null | grep -oE '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$')
-            if [[ -n "$ip" ]]; then
-                break
-            fi
-        done
-    fi
-
-    if [[ -z "$ip" ]]; then
-        mtproxy_log_error "Failed to detect server IP"
-        return 1
-    fi
-
-    echo "$ip"
-    return 0
-}
-
-# ============================================================================
 # FUNCTION: generate_mtproxy_deeplink (v6.1)
 # ============================================================================
 # Description: Generate Telegram MTProxy deep link for user
@@ -506,11 +459,9 @@ generate_mtproxy_deeplink() {
 
     # Get server IP if not provided
     if [[ -z "$server_ip" ]]; then
-        server_ip=$(get_server_ip)
-        if [[ -z "$server_ip" ]]; then
-            return 1
-        fi
+        server_ip=$(get_server_ip) || return 1
     fi
+    is_server_ipv4 "$server_ip" || return 1
 
     local mtproxy_port="${MTPROXY_PORT}"
 
@@ -640,7 +591,7 @@ show_mtproxy_config() {
 
     # Get server IP
     local server_ip
-    server_ip=$(get_server_ip)
+    server_ip=$(get_server_ip) || return 1
 
     local mtproxy_port="${MTPROXY_PORT}"
 
@@ -853,6 +804,47 @@ validate_fake_tls_domain() {
     return 0
 }
 
+# mtg uses Go's "tcp" network. A wildcard IPv4 address can accept IPv6 too.
+mtg_bind_ipv4() {
+    local public=$1 addresses routes device candidate
+    addresses=$(ip -o -4 addr show up scope global) || return 1
+    if awk -v ip="$public" '{split($4,a,"/"); if (a[1]==ip) found=1} END{exit !found}' <<< "$addresses"; then
+        printf '%s\n' "$public"
+        return 0
+    fi
+
+    # Behind NAT use the single IPv4 on the default interface. Ignore Docker bridges.
+    routes=$(ip -4 route show default) || return 1
+    device=$(awk '{for(i=1;i<NF;i++) if ($i=="dev") print $(i+1)}' <<< "$routes" | sort -u) || return 1
+    candidate=$(awk -v dev="$device" '{sub(/@.*/, "", $2)} $2==dev {split($4,a,"/"); print a[1]}' <<< "$addresses")
+    if ! is_server_ipv4 "$candidate"; then
+        mtproxy_log_error "Cannot select a unique local IPv4 for MTProxy. Check SERVER_IP and the default interface."
+        return 1
+    fi
+    printf '%s\n' "$candidate"
+}
+
+mtg_config_ipv4() {
+    local address
+    address=$(sed -nE '/^[[:space:]]*\[/q; s/^bind-to = "([0-9.]+):'"$MTPROXY_PORT"'"$/\1/p' "$1") || return 1
+    if ! is_server_ipv4 "$address"; then
+        mtproxy_log_error "Expected a specific MTProxy IPv4 address. Run familytraffic-mtproxy setup."
+        return 1
+    fi
+    printf '%s\n' "$address"
+}
+
+verify_mtg_ipv4() {
+    local address sockets ipv6
+    address=$(mtg_config_ipv4 "$1") || return 1
+    sockets=$(ss -4 -H -ltn "sport = :$MTPROXY_PORT") || return 1
+    ipv6=$(ss -6 -H -ltn "sport = :$MTPROXY_PORT") || return 1
+    [[ -z $ipv6 && $(awk '{print $4}' <<< "$sockets") == "$address:$MTPROXY_PORT" ]] || {
+        mtproxy_log_error "Expected MTProxy to listen only on $address:$MTPROXY_PORT."
+        return 1
+    }
+}
+
 # ============================================================================
 # FUNCTION: generate_mtg_toml (v7.0)
 # ============================================================================
@@ -861,6 +853,7 @@ validate_fake_tls_domain() {
 # Parameters:
 #   $1 - masquerade_domain: domain used as Fake TLS masquerade (e.g., proxy.example.com)
 #                           Defaults to reading DOMAIN from /opt/familytraffic/.env
+#   $2 - local IPv4 selected before setup or secret rotation
 #
 # Returns:
 #   0 on success, 1 on failure
@@ -875,7 +868,7 @@ validate_fake_tls_domain() {
 #   generate_mtg_toml "proxy.example.com"
 # ============================================================================
 generate_mtg_toml() {
-    local masquerade_domain="${1:-}"
+    local masquerade_domain="${1:-}" bind_ip="${2:-}" public
 
     mtproxy_log_info "Generating mtg.toml for mtg v2..."
 
@@ -920,14 +913,20 @@ generate_mtg_toml() {
         return 1
     fi
 
+    if [[ -z $bind_ip ]]; then
+        public=$(get_server_ip) || return 1
+        bind_ip=$(mtg_bind_ipv4 "$public") || return 1
+    fi
+    is_server_ipv4 "$bind_ip" || return 1
+
     # Create backup if file exists
     if [[ -f "${MTG_CONFIG_FILE}" ]]; then
-        cp "${MTG_CONFIG_FILE}" "${MTG_CONFIG_FILE}.bak"
+        cp "${MTG_CONFIG_FILE}" "${MTG_CONFIG_FILE}.bak" || return 1
         mtproxy_log_info "  Backup created: ${MTG_CONFIG_FILE}.bak"
     fi
 
     # Generate mtg.toml
-    cat > "${MTG_CONFIG_FILE}" <<TOML
+    cat > "${MTG_CONFIG_FILE}" <<TOML || return 1
 # mtg.toml — mtg v2 (nineseconds/mtg) configuration
 # Generated by lib/mtproxy_manager.sh
 # DO NOT EDIT MANUALLY — regenerate via: familytraffic-mtproxy setup
@@ -935,10 +934,9 @@ generate_mtg_toml() {
 debug = false
 secret = "${secret}"
 
-bind-to = "0.0.0.0:${MTPROXY_PORT}"
+bind-to = "${bind_ip}:${MTPROXY_PORT}"
 
-# Force IPv4 — servers without global IPv6 connectivity fail to reach
-# the fake-TLS domain via IPv6 (mtg v2 defaults to prefer-ipv6).
+# Prefer IPv4 for outbound Telegram connections.
 # NOTE: prefer-ip must be at top level, NOT under [network].
 prefer-ip = "prefer-ipv4"
 
@@ -962,7 +960,7 @@ tolerate-time-skewness = "3m"
   port = ${MTG_CLOAK_PORT}
 TOML
 
-    chmod 600 "${MTG_CONFIG_FILE}"
+    chmod 600 "${MTG_CONFIG_FILE}" || return 1
 
     mtproxy_log_success "mtg.toml generated"
     mtproxy_log_info "  File:     ${MTG_CONFIG_FILE}"
@@ -982,6 +980,7 @@ TOML
 # Returns: 0 on success, 1 on failure
 # ============================================================================
 mtg_supervisord_start() {
+    mtg_config_ipv4 "$MTG_CONFIG_FILE" >/dev/null || return 1
     mtproxy_log_info "Starting mtg via supervisorctl..."
 
     if ! docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf start mtg 2>/dev/null; then
@@ -989,6 +988,7 @@ mtg_supervisord_start() {
         return 1
     fi
 
+    verify_mtg_ipv4 "$MTG_CONFIG_FILE" || return 1
     mtproxy_log_success "mtg started (supervisord)"
     return 0
 }
@@ -1020,6 +1020,7 @@ mtg_supervisord_stop() {
 # Returns: 0 on success, 1 on failure
 # ============================================================================
 mtg_supervisord_restart() {
+    mtg_config_ipv4 "$MTG_CONFIG_FILE" >/dev/null || return 1
     mtproxy_log_info "Restarting mtg via supervisorctl..."
 
     if ! docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf restart mtg 2>/dev/null; then
@@ -1027,6 +1028,7 @@ mtg_supervisord_restart() {
         return 1
     fi
 
+    verify_mtg_ipv4 "$MTG_CONFIG_FILE" || return 1
     mtproxy_log_success "mtg restarted (supervisord)"
     return 0
 }
@@ -1079,11 +1081,13 @@ EOF
 
     # Notify running supervisord: reread detects new conf, update starts mtg (autostart=true)
     if docker ps --format '{{.Names}}' | grep -q "^${FAMILYTRAFFIC_CONTAINER}$"; then
-        docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf reread 2>/dev/null || true
-        docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf update 2>/dev/null || true
+        docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf reread 2>/dev/null || return 1
+        docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf update 2>/dev/null || return 1
         # Always restart mtg so it picks up the latest mtg.toml from disk.
         # reread+update only starts stopped processes — a running mtg keeps the old config in memory.
-        docker exec "${FAMILYTRAFFIC_CONTAINER}" supervisorctl -c /etc/familytraffic/supervisord.conf restart mtg 2>/dev/null || true
+        mtg_supervisord_restart || return 1
+    else
+        return 1
     fi
 
     mtproxy_log_success "mtg enabled (autostart=true on container restarts)"
@@ -1138,20 +1142,44 @@ mtg_ufw_allow() {
         return 0
     fi
 
-    # Check if UFW is active
-    if ! ufw status 2>/dev/null | grep -q "Status: active"; then
+    local status_text existing
+    status_text=$(LC_ALL=C ufw status) || return 1
+    if [[ $status_text != *'Status: active'* ]]; then
         mtproxy_log_info "UFW is inactive — skipping firewall rule for port ${MTPROXY_PORT}"
         return 0
     fi
 
-    # Check if rule already exists
-    if ufw status 2>/dev/null | grep -q "${MTPROXY_PORT}/tcp"; then
-        mtproxy_log_info "UFW rule for port ${MTPROXY_PORT}/tcp already exists"
+    # Leave existing restrictions and IPv6 rules under operator control.
+    existing=$(awk -v port="$MTPROXY_PORT" '
+        {
+            sub(/ +#.*/, "")
+            if ($0 ~ /\(v6\)/) next
+            for (i=1; i<=NF && $i !~ /^(ALLOW|LIMIT|DENY|REJECT)$/; i++) {
+                if ($i !~ /^[0-9,:]+(\/tcp)?$/) continue
+                sub(/\/tcp$/, "", $i)
+                n=split($i,parts,",")
+                for (j=1; j<=n; j++) {
+                    split(parts[j],r,":")
+                    if (port==r[1] || (port>r[1] && port<=r[2])) print $0
+                }
+            }
+        }' <<< "$status_text") || return 1
+    if [[ -n $existing ]]; then
+        if [[ ! $existing =~ ^${MTPROXY_PORT}[[:space:]]+ALLOW[[:space:]]+Anywhere[[:space:]]*$ ]]; then
+            mtproxy_log_error "Review the existing UFW policy for MTProxy port $MTPROXY_PORT before setup."
+            return 1
+        fi
         return 0
     fi
+    if [[ ${1:-} == verify ]]; then
+        mtproxy_log_error "Missing IPv4 UFW grant for MTProxy port $MTPROXY_PORT."
+        return 1
+    fi
+    [[ ${1:-} != check ]] || return 0
 
     mtproxy_log_info "Opening UFW port ${MTPROXY_PORT}/tcp (MTProxy Fake TLS)..."
-    ufw allow "${MTPROXY_PORT}/tcp" comment 'MTProxy Fake TLS (mtg v2)' && ufw reload
+    ufw allow proto tcp from 0.0.0.0/0 to any port "$MTPROXY_PORT" comment 'MTProxy Fake TLS (mtg v2)' || return 1
+    ufw reload || return 1
 
     mtproxy_log_success "UFW: port ${MTPROXY_PORT}/tcp allowed"
     return 0
@@ -1171,20 +1199,21 @@ mtg_ufw_deny() {
         return 0
     fi
 
-    # Check if UFW is active
-    if ! ufw status 2>/dev/null | grep -q "Status: active"; then
+    local status_text
+    status_text=$(LC_ALL=C ufw status) || return 1
+    if [[ $status_text != *'Status: active'* ]]; then
         mtproxy_log_info "UFW is inactive — skipping firewall rule removal"
         return 0
     fi
 
-    # Check if rule exists
-    if ! ufw status 2>/dev/null | grep -q "${MTPROXY_PORT}/tcp"; then
+    if ! grep -Eq "^${MTPROXY_PORT}/tcp +ALLOW +Anywhere +# MTProxy Fake TLS \(mtg v2\)$" <<< "$status_text"; then
         mtproxy_log_info "UFW rule for port ${MTPROXY_PORT}/tcp not found"
         return 0
     fi
 
     mtproxy_log_info "Closing UFW port ${MTPROXY_PORT}/tcp..."
-    ufw delete allow "${MTPROXY_PORT}/tcp" && ufw reload
+    ufw delete allow proto tcp from 0.0.0.0/0 to any port "$MTPROXY_PORT" || return 1
+    ufw reload || return 1
 
     mtproxy_log_success "UFW: port ${MTPROXY_PORT}/tcp denied"
     return 0

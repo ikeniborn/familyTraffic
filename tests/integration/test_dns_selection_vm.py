@@ -4,10 +4,10 @@ import unittest
 from reinstall_guest import CAPTURE, FRESH, PROMPT, STOP, TRAFFIC, guest
 from test_opennebula_dns_vm import queries, wire_name
 
-CUSTOM = r"2\n192.0.2.2\nyes\nresolver.example\n"
-SMART = r"3\n192.0.2.2\nyes\nresolver.example\n"
-SPLIT = SMART + r"2\nprotected.example\n"
-SPLIT_PAIR = r"3\n192.0.2.2\n192.0.2.8\nresolver.example\nresolver.example\n2\nprotected.example\n"
+CUSTOM_SERVERS = r"2\n192.0.2.2\nyes\nresolver.example\n"
+CUSTOM = CUSTOM_SERVERS + r"\n"
+SPLIT = CUSTOM_SERVERS + r"2\nprotected.example\n"
+SPLIT_PAIR = r"2\n192.0.2.2\n192.0.2.8\nresolver.example\nresolver.example\n2\nprotected.example\n"
 FINGERPRINT = "sha256sum /etc/unbound/familytraffic.conf /opt/familytraffic/{.env,data/users.json}"
 PUBLIC = {"1.1.1.1", "8.8.8.8", "9.9.9.9"}
 
@@ -91,18 +91,18 @@ dns_local_ok
             self.assertNotIn("Backup DNS server IP", log)
             self.assertNotIn("Choose DNS", log)
             self.assertEqual(vm.run(FINGERPRINT), before)
-            log = reinstall(vm, SMART + r"\n")
+            log = reinstall(vm, CUSTOM.replace("resolver.example", "example.org"))
             self.assertIn("receives all external DNS queries", log)
             self.assertNotIn("Domains and their subdomains", log)
-            smart = vm.run(FINGERPRINT)
-            self.assertNotEqual(before, smart)
+            updated = vm.run(FINGERPRINT)
+            self.assertNotEqual(before, updated)
             log = reinstall(vm, r"\n")
             self.assertIn("Deployment verified", log)
             self.assertNotIn("Backup DNS server IP", log)
-            self.assertEqual(vm.run(FINGERPRINT), smart)
+            self.assertEqual(vm.run(FINGERPRINT), updated)
             # A bad certificate must fail before applying any new settings.
             self.assertIn("No verified reply", reinstall(vm, CUSTOM.replace("resolver", "wrong"), 1))
-            self.assertEqual(vm.run(FINGERPRINT), smart)
+            self.assertEqual(vm.run(FINGERPRINT), updated)
             vm.run("test ! -e /opt/familytraffic/.reinstall-pending")
             self.assertEqual({ip for ip, _ in queries(vm)}, {"192.0.2.2"})
             self.assertEqual(int(vm.run(STOP)), 0)
@@ -122,7 +122,7 @@ sed -i '/^FT_DNS_CONFIG_SHA256=/d' /opt/familytraffic/.env
 systemctl restart familytraffic-unbound
 : >/root/fixture/queries""")
             vm.run(CAPTURE)
-            self.assertIn("Deployment verified", reinstall(vm, SMART + r"2\nprotected.example, example.org\n"))
+            self.assertIn("Deployment verified", reinstall(vm, CUSTOM_SERVERS + r"2\nprotected.example, example.org\n"))
             vm.run(r"""
 test "$(stat -c %a /etc/unbound/familytraffic.conf)" = 600
 for name in protected.example www.protected.example notprotected.example protected.example.other; do
@@ -162,7 +162,7 @@ touch /root/cache-hit
 CHECK
 sed -i '/^    verify_health || return 1$/r /root/offline' lib/deployment_transaction.sh
 """)
-            fresh(vm, SMART + r"\n", r"""
+            fresh(vm, CUSTOM, r"""
 dns_lookup_ok example.org
 dns_lookup_ok example.com
 managed_container_dns example.org

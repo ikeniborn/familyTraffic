@@ -66,6 +66,7 @@ PREDEFINED_DESTINATIONS=(
 # Returns: 0 on success, 1 on failure or user cancellation
 # v5.1: VLESS_PORT hardcoded to 8443 (nginx architecture requirement)
 # =============================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/service_modes.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/managed_dns.sh"
 
@@ -726,7 +727,7 @@ prompt_domain_email() {
     echo ""
     echo -e "${YELLOW}Requirements:${NC}"
     echo "  ✓ A domain name pointing to this server"
-    echo "  ✓ DNS A record configured (domain → server IP)"
+    echo "  ✓ DNS A record pointing to this server and no AAAA records"
     echo "  ✓ Port 80 accessible (temporary, for ACME challenge)"
     echo "  ✓ Valid email for renewal notifications"
     echo ""
@@ -739,7 +740,7 @@ prompt_domain_email() {
 
     # Prompt for domain
     local server_ip
-    server_ip=$(get_server_public_ip)
+    server_ip=$(get_server_public_ip) || return 1
 
     echo -e "${CYAN}Server Public IP: ${server_ip}${NC}"
     echo ""
@@ -777,6 +778,13 @@ prompt_domain_email() {
             echo "  2. Wait for DNS propagation (1-48 hours)"
             echo "  3. Verify: dig +short $domain_input"
             echo ""
+            local retry
+            retry=$(prompt_yes_no 'Try another domain?' yes) || return 1
+            [[ $retry == yes ]] || return 1
+            continue
+        fi
+
+        if ! check_proxy_aaaa "$domain_input"; then
             local retry
             retry=$(prompt_yes_no 'Try another domain?' yes) || return 1
             [[ $retry == yes ]] || return 1
@@ -848,26 +856,6 @@ prompt_domain_email() {
 
     return 0
 }
-
-# =============================================================================
-# FUNCTION: get_server_public_ip
-# =============================================================================
-# Description: Get server's public IP address
-# Returns: Public IP address as string, or "Unable to detect" on failure
-# =============================================================================
-get_server_public_ip() {
-    local ip
-
-    # Try multiple methods to get public IP
-    ip=$(curl -s -4 ifconfig.me 2>/dev/null) || \
-    ip=$(curl -s -4 icanhazip.com 2>/dev/null) || \
-    ip=$(curl -s -4 api.ipify.org 2>/dev/null) || \
-    ip=$([[ ${FT_DNS_CANDIDATE:-${FT_MANAGED_DNS:-0}} != 1 ]] && dig +short myip.opendns.com @resolver1.opendns.com 2>/dev/null) || \
-    ip="Unable to detect"
-
-    echo "$ip"
-}
-
 
 # =============================================================================
 # FUNCTION: prompt_enable_public_proxy
