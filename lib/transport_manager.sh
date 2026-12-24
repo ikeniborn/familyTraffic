@@ -200,7 +200,7 @@ _regenerate_nginx_config() {
 
     # Auto-detect MTProxy cloak-port from existing nginx.conf
     local enable_cloak="false"
-    if [[ -f "${nginx_conf_dir}/nginx.conf" ]] && grep -q 'listen 4443' "${nginx_conf_dir}/nginx.conf" 2>/dev/null; then
+    if [[ -f "${nginx_conf_dir}/nginx.conf" ]] && grep -Eq 'listen (127\.0\.0\.1:)?4443 ' "${nginx_conf_dir}/nginx.conf" 2>/dev/null; then
         enable_cloak="true"
     fi
 

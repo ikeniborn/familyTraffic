@@ -275,7 +275,7 @@ check_deployed_services() {
             docker exec familytraffic /usr/bin/xray run -test -config /etc/xray/config.json >/dev/null 2>&1 || return 1
         fi
         docker exec familytraffic nginx -t >/dev/null 2>&1 || return 1
-        ss -H -ltn 'sport = :8443' | grep -q . || return 1
+        ss -4 -H -ltn 'sport = :8443' | grep -q . || return 1
         LC_ALL=C ufw status | grep -Eq "^$FT_VLESS_PUBLIC_PORT/tcp +ALLOW" || return 1
     fi
     if [[ $FT_DNS_CANDIDATE == 1 ]] && ! managed_container_dns "$name"; then
@@ -283,6 +283,10 @@ check_deployed_services() {
         return 1
     fi
     verify_health || return 1
+    if [[ $OPERATION == reinstall && -f $DEPLOY_ROOT/config/supervisord.d/mtg.conf ]]; then
+        (source "$REINSTALL_LIB/mtproxy_manager.sh" >/dev/null &&
+            verify_mtg_ipv4 "$DEPLOY_ROOT/config/mtproxy/mtg.toml" && mtg_ufw_allow verify) || return 1
+    fi
     if [[ $OPERATION == fresh ]]; then
         verify_installation || return 1
     fi
@@ -463,6 +467,7 @@ run_deployment() {
         echo "$image" >"$BACKUP/image" || return 1
         stage_endpoints "$DEPLOY_ROOT" "$stage" || return 1
         if [[ $FT_DNS_CANDIDATE == 1 ]]; then stage_dns_consumers "$DEPLOY_ROOT" "$stage" || return 1; fi
+        if [[ $choice == reinstall ]]; then stage_mtg_ipv4 "$DEPLOY_ROOT" "$stage" || return 1; fi
         validate_staged_endpoints "$DEPLOY_ROOT" "$stage" "$image" || { security_cleanup; return 1; }
     fi
     if [[ $FT_DNS_CANDIDATE == 1 ]]; then

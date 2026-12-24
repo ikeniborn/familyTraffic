@@ -1109,7 +1109,7 @@ generate_nginx_config_wrapper() {
         xhttp_sub=$(awk '/# XHTTP Tier 2/ {print $1}' "$nginx_conf")
         grpc_sub=$(awk '/# gRPC Tier 2/ {print $1}' "$nginx_conf")
         [[ -n "$ws_sub$xhttp_sub$grpc_sub" ]] && enable_tier2=true
-        if grep -q 'listen 4443' "$nginx_conf"; then enable_cloak=true; fi
+        if grep -Eq 'listen (127\.0\.0\.1:)?4443 ' "$nginx_conf"; then enable_cloak=true; fi
     fi
     local tmp_conf="${nginx_conf}.tmp"
     if ! generate_nginx_config "${cert_domain}" "$enable_tier2" "$ws_sub" "$xhttp_sub" "$grpc_sub" "$enable_cloak" "${enable_notls}" > "$tmp_conf"; then

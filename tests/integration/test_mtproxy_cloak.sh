@@ -146,7 +146,7 @@ get_domain() {
 
 test_01_cloak_port_in_nginx_config() {
     print_header "TEST 1: Cloak Port in Nginx Configuration"
-    print_test "Verify nginx.conf contains listen ${MTG_CLOAK_PORT}"
+    print_test "Verify the loopback binding on port ${MTG_CLOAK_PORT}"
 
     # Try production nginx.conf first, then docker source
     local nginx_conf=""
@@ -163,10 +163,10 @@ test_01_cloak_port_in_nginx_config() {
 
     print_info "Checking: $nginx_conf"
 
-    if grep -qE "listen[[:space:]]+${MTG_CLOAK_PORT}" "$nginx_conf" 2>/dev/null; then
-        print_success "nginx.conf contains 'listen ${MTG_CLOAK_PORT}'"
+    if grep -Fq "listen 127.0.0.1:${MTG_CLOAK_PORT} ssl;" "$nginx_conf" 2>/dev/null; then
+        print_success "nginx.conf binds the cloak port to loopback"
     else
-        print_failure "nginx.conf missing 'listen ${MTG_CLOAK_PORT}'"
+        print_failure "nginx.conf is missing the loopback binding for the cloak port"
     fi
 }
 
@@ -289,10 +289,11 @@ test_06_port_2053_no_protocol_banner() {
         return 0
     fi
 
-    # Check if port 2053 is actually listening (mtg must be running)
-    if ! ss -tulnp 2>/dev/null | grep -q ":${MTPROXY_PORT}"; then
-        print_skip "port ${MTPROXY_PORT} banner check" "mtg not running on port ${MTPROXY_PORT}"
-        return 0
+    local bind_ip
+    bind_ip=$(ss -4 -H -ltn "sport = :$MTPROXY_PORT" | awk '{split($4,a,":"); print a[1]}')
+    if [[ -z $bind_ip || $bind_ip == 0.0.0.0 || -n $(ss -6 -H -ltn "sport = :$MTPROXY_PORT") ]]; then
+        print_failure "Expected a specific IPv4 listener on port $MTPROXY_PORT"
+        return 1
     fi
 
     # Send 64 random bytes and read response
@@ -300,7 +301,7 @@ test_06_port_2053_no_protocol_banner() {
     random_bytes=$(dd if=/dev/urandom bs=64 count=1 2>/dev/null)
 
     local response=""
-    response=$(echo "$random_bytes" | timeout 3 nc 127.0.0.1 "${MTPROXY_PORT}" 2>/dev/null || true)
+    response=$(echo "$random_bytes" | timeout 3 nc "$bind_ip" "${MTPROXY_PORT}" 2>/dev/null || true)
 
     # mtg (Fake TLS) must NOT return an MTProxy plaintext banner
     if echo "$response" | strings 2>/dev/null | grep -qiE "proxy|mtproto|telegram|abcd|error"; then

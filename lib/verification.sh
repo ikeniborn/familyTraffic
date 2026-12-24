@@ -94,9 +94,9 @@ verify_installation() {
     verify_network_mode
     verify_xray_config || return 1
     validate_mandatory_tls
-    verify_ufw_rules
+    verify_ufw_rules || return 1
     verify_container_internet
-    verify_port_listening
+    verify_port_listening || return 1
 
     # Display summary
     display_verification_summary
@@ -442,8 +442,9 @@ verify_ufw_rules() {
         return 0
     fi
 
-    local ufw_status=$(ufw status 2>/dev/null | head -n1 || echo "")
-    if [[ "$ufw_status" =~ "Status: active" ]]; then
+    local rules port
+    rules=$(LC_ALL=C ufw status numbered) || return 1
+    if [[ $rules == *'Status: active'* ]]; then
         log_success "UFW is active"
     else
         log_warning "UFW is not active"
@@ -451,12 +452,11 @@ verify_ufw_rules() {
         return 0
     fi
 
-    local rules port
-    rules=$(ufw status numbered) || return 1
     for port in "${FT_VLESS_PUBLIC_PORT-443}" "${FT_HTTPS_PROXY_PORT-}" "${FT_SOCKS_TLS_PORT-}" "${FT_HTTP_PLAIN_PORT-}" "${FT_SOCKS_PLAIN_PORT-}"; do
         [[ -n $port ]] || continue
-        if ! grep -Eq "(^|] *)${port}/tcp[[:space:]]+ALLOW" <<< "$rules"; then
-            log_error "Missing UFW grant for selected port $port"
+        if ! grep -Eq "^(\[ *[0-9]+\] +)?${port}/tcp +ALLOW IN +Anywhere( +#.*)? *$" <<< "$rules"; then
+            log_error "Missing IPv4 UFW grant for selected port $port"
+            return 1
         fi
     done
 
@@ -583,7 +583,7 @@ verify_port_listening() {
     log_info "Verification 8/10: Checking port listening status..."
 
     local port sockets
-    sockets=$(ss -H -ltn) || return 1
+    sockets=$(ss -4 -H -ltn) || return 1
     for port in "${FT_VLESS_PUBLIC_PORT-443}" "${FT_HTTPS_PROXY_PORT-}" "${FT_SOCKS_TLS_PORT-}" "${FT_HTTP_PLAIN_PORT-}" "${FT_SOCKS_PLAIN_PORT-}"; do
         [[ -n $port ]] || continue
         if awk -v port="$port" '$4 ~ (":" port "$") {found=1} END{exit !found}' <<< "$sockets"; then

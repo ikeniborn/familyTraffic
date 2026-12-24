@@ -82,3 +82,21 @@ setup() {
     grep -Fxq 'SERVER_IP=192.0.2.44' "$stage/.env"
     grep -Fq '@192.0.2.44:443?' "$stage/data/clients/alice/vless_uri.txt"
 }
+
+@test "IPv6-only sockets do not verify a selected IPv4 port" {
+    ss() { if [[ " $* " != *' -4 '* ]]; then echo 'LISTEN 0 128 [::]:443 [::]:*'; fi; }
+    sleep() { :; }
+    run verify_selected_listeners
+    [ "$status" -ne 0 ]
+    source lib/verification.sh
+    get_server_ip() { return 1; }
+    run verify_port_listening
+    [ "$status" -ne 0 ]
+}
+
+@test "fresh verification requires an incoming IPv4 rule" {
+    source lib/verification.sh
+    ufw() { printf '%s\n' 'Status: active' '[ 1] 443/tcp (v6) ALLOW IN Anywhere (v6)' '[ 2] 443/tcp ALLOW OUT Anywhere'; }
+    run verify_ufw_rules
+    [ "$status" -ne 0 ]
+}

@@ -25,7 +25,16 @@ If detection fails, check the server address before issuing client profiles.
 For servers behind NAT, check that the detected address accepts incoming connections.
 TLS proxy links retain the domain for certificate validation. Local proxy links use `127.0.0.1`.
 
-This policy applies to client connections. It leaves outgoing Xray traffic, host IPv6, firewall rules and DNS provider addresses unchanged.
+MTProxy advertises the public IPv4 in Telegram links. Setup binds mtg to that address when it belongs to the host.
+Behind NAT, it selects the single IPv4 address on the default interface. Forward the public TCP port to this address.
+If the choice is ambiguous, setup stops. Check the addresses and default route before retrying.
+The internal nginx listener on TCP 4443 uses `127.0.0.1`. Keep that port closed externally.
+
+On an active UFW firewall, setup adds an IPv4-only rule for MTProxy when needed.
+Existing IPv6 rules stay in place. Review custom restrictions before setup.
+An IPv6-only grant cannot satisfy IPv4 verification for an authenticated proxy.
+The proxy Fail2ban jail covers HTTP and SOCKS authentication failures. It does not cover MTProxy or VLESS.
+Keep IPv6 protection for other services. This policy preserves outgoing Xray traffic, host IPv6 and DNS provider addresses.
 
 ## Open the public website
 

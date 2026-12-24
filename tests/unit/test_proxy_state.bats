@@ -70,7 +70,7 @@ setup() {
     sed -n '/^http {/,$p' "$BATS_TEST_TMPDIR/false.conf" > "$BATS_TEST_TMPDIR/http-false"
     cmp "$BATS_TEST_TMPDIR/http-true" "$BATS_TEST_TMPDIR/http-false"
     grep -q ws.example.com "$BATS_TEST_TMPDIR/http-true"
-    grep -q 'listen 4443 ssl;' "$BATS_TEST_TMPDIR/http-true"
+    grep -Fq 'listen 127.0.0.1:4443 ssl;' "$BATS_TEST_TMPDIR/http-true"
 }
 
 @test "transport regeneration preserves inode state files and explicit false" {

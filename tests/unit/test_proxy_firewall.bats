@@ -69,3 +69,15 @@ setup() {
     run validate_proxy_firewall false
     [ "$status" -ne 0 ]
 }
+
+@test "an IPv6 grant alone cannot satisfy IPv4 preflight or trigger a new opening" {
+    FT_SERVICE_MODE=proxy FT_HTTPS_PROXY_PORT=443
+    echo '[ 1] 443/tcp (v6) ALLOW IN Anywhere (v6) # FamilyTraffic proxy auth' > "$rules"
+    run reconcile_proxy_firewall false
+    [ "$status" -ne 0 ]
+    [[ "$output" == *IPv4* ]]
+    [ ! -s "$trace" ]
+    echo '[ 2] 443/tcp ALLOW IN Anywhere # FamilyTraffic proxy auth' >> "$rules"
+    reconcile_proxy_firewall false
+    [ ! -s "$trace" ]
+}
