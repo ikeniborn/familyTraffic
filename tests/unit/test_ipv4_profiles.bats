@@ -96,8 +96,13 @@ setup() {
 @test "SNI link never guesses from SERVER_IP on ambiguous, invalid or failed DNS" {
     echo 'SERVER_IP=198.51.100.8' > "$ENV_FILE"
     local uri=https://alice:fixture@proxy.example.test:443
-    dig() { printf 'proxy.example.test. 60 IN A %s\n' "$ip"; }
-    for ip in '' 127.0.0.1 10.1.2.3 192.168.1.1 172.16.0.1 100.64.0.1 169.254.1.2 999.1.1.1 2001:db8::1; do
+    local dns_address=192.0.2.10
+    dig() { printf 'proxy.example.test. 60 IN A %s\n' "$dns_address"; }
+    run show_https_sni_link "$uri"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'@192.0.2.10:443?sni=proxy.example.test' ]]
+
+    for dns_address in '' 127.0.0.1 10.1.2.3 192.168.1.1 172.16.0.1 100.64.0.1 169.254.1.2 999.1.1.1 2001:db8::1; do
         run show_https_sni_link "$uri"
         [ "$status" -eq 0 ]
         [ -z "$output" ]
