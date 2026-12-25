@@ -81,3 +81,48 @@ setup() {
     ENABLE_PUBLIC_PROXY=false
     [ "$(proxy_client_address http)" = http://127.0.0.1:8118 ]
 }
+
+@test "SNI link uses the single ingress A record and preserves the TLS name and port" {
+    FT_MANAGED_DNS=1
+    dig() {
+        [[ $* == *'@127.0.0.1'* && $* == *'-q proxy.example.test -t A'* && $* != *fixture* ]] || return 1
+        printf '%s\n' 'proxy.example.test. 60 IN CNAME edge.example.test.' 'edge.example.test. 60 IN A 192.0.2.10'
+    }
+    run show_https_sni_link 'https://alice:fixture+pass@proxy.example.test:9443'
+    [ "$status" -eq 0 ]
+    [[ $output == *'https://alice:fixture+pass@192.0.2.10:9443?sni=proxy.example.test' ]]
+}
+
+@test "SNI link never guesses from SERVER_IP on ambiguous, invalid or failed DNS" {
+    echo 'SERVER_IP=198.51.100.8' > "$ENV_FILE"
+    local uri=https://alice:fixture@proxy.example.test:443
+    local dns_address=192.0.2.10
+    dig() { printf 'proxy.example.test. 60 IN A %s\n' "$dns_address"; }
+    run show_https_sni_link "$uri"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'@192.0.2.10:443?sni=proxy.example.test' ]]
+
+    for dns_address in '' 127.0.0.1 10.1.2.3 192.168.1.1 172.16.0.1 100.64.0.1 169.254.1.2 999.1.1.1 2001:db8::1; do
+        run show_https_sni_link "$uri"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    done
+    dig() { printf 'proxy.example.test. 60 IN A %s\n' 192.0.2.1 192.0.2.2; }
+    run show_https_sni_link "$uri"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    dig() { return 9; }
+    run show_https_sni_link "$uri"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+@test "plaintext, numeric and malformed proxy names skip SNI and DNS" {
+    dig() { touch "$VLESS_HOME/queried"; }
+    for endpoint in http://proxy.example.test http://127.0.0.1 https://192.0.2.8 https://localhost 'https://bad.name?x=1' 'https://[::1]'; do
+        run show_https_sni_link "${endpoint%://*}://alice:fixture@${endpoint#*://}:443"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    done
+    [ ! -e "$VLESS_HOME/queried" ]
+}
