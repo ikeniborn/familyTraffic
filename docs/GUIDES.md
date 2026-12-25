@@ -36,6 +36,26 @@ An IPv6-only grant cannot satisfy IPv4 verification for an authenticated proxy.
 The proxy Fail2ban jail covers HTTP and SOCKS authentication failures. It does not cover MTProxy or VLESS.
 Keep IPv6 protection for other services. This policy preserves outgoing Xray traffic, host IPv6 and DNS provider addresses.
 
+## Copy a fixed IPv4 link for outbound-proxy
+
+Use an outbound-proxy build that supports the fixed IPv4 and SNI format introduced in v0.14.0.
+Interactive user creation, credential display and password reset keep the usual HTTPS link.
+When the server resolves one suitable IPv4 address, the CLI also shows a link like this example.
+
+```text
+https://alice:example-password@192.0.2.10:443?sni=proxy.example.com
+```
+
+The client connects to the address and verifies the certificate against the original domain.
+Behind NAT, point the domain's A record at the inbound address. Forward the displayed TCP port without changing it.
+The CLI ignores the outbound address in `SERVER_IP` for this link. DNS alone cannot confirm port forwarding.
+Check the address from the client network. After a DNS change, copy a fresh link with `familytraffic show-user`.
+
+If DNS fails or returns multiple addresses, use the usual link.
+The CLI skips private, loopback, link-local and carrier NAT addresses, numeric hosts and plaintext proxies.
+The single-line `http_config.txt` and application exports stay unchanged.
+With `--proxy-password-stdin`, creation prints neither credential link. Keep both links private.
+
 ## Open the public website
 
 On a proxy-only installation with default ports, open `https://<domain>/`. In combined mode, the same page is available at `https://<domain>/` and `https://<domain>:8118/`. For custom ports, append the selected public port to the domain. HTTPS clients use 443 when the port is omitted.

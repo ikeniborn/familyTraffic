@@ -109,10 +109,12 @@ ENV
     source "$BATS_TEST_DIRNAME/../../lib/user_management.sh"
     echo '{"users":[{"username":"alice","connection_type":"proxy","proxy_password":"fixture-password"}]}' > "$USERS_JSON"
     get_server_ip() { echo 192.0.2.1; }
+    dig() { return 9; }
     for command in get_user_info show_proxy_credentials; do
         run "$command" alice
         [ "$status" -eq 0 ]
         [[ "$output" == *'https://alice:fixture-password@service.test:443'* ]]
+        [[ "$output" != *'?sni='* ]]
     done
     export_all_proxy_configs alice fixture-password
     [ "$(cat "$CLIENTS_DIR/alice/http_config.txt")" = 'https://alice:fixture-password@service.test:443' ]

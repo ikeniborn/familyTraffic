@@ -46,6 +46,7 @@ JSON
     source "$PROJECT_ROOT/lib/user_management.sh"
     initialize_pending_proxy_config "$XRAY_CONFIG"
     reload_xray() { validate_proxy_auth_config "$XRAY_CONFIG"; }
+    dig() { echo 'proxy.example.test. 60 IN A 192.0.2.10'; }
 }
 
 @test "generate_proxy_password produces 32-character lowercase hexadecimal password" {
@@ -139,6 +140,30 @@ JSON
     validate_saved_proxy_accounts "$XRAY_CONFIG" "$USERS_JSON"
     [ "$(cat "$CLIENTS_DIR/alice/http_config.txt")" = "https://alice:${saved_pass}@proxy.example.test:443" ]
     [ "$(cat "$CLIENTS_DIR/alice/socks5_config.txt")" = "socks5s://alice:${saved_pass}@proxy.example.test:1080" ]
+}
+
+@test "HTTPS links pin ingress behind NAT on create, display and password reset" {
+    echo 'SERVER_IP=198.51.100.8' >> "$ENV_FILE"
+    run create_user alice proxy </dev/null
+    [ "$status" -eq 0 ]
+    local password next command
+    password=$(jq -r '.users[0].proxy_password' "$USERS_JSON")
+    [[ "$output" == *"https://alice:$password@proxy.example.test:443"* ]]
+    [[ "$output" == *"https://alice:$password@192.0.2.10:443?sni=proxy.example.test"* ]]
+
+    for command in get_user_info show_proxy_credentials; do
+        run "$command" alice
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"https://alice:$password@proxy.example.test:443"* ]]
+        [[ "$output" == *"https://alice:$password@192.0.2.10:443?sni=proxy.example.test"* ]]
+    done
+
+    run reset_proxy_password alice
+    [ "$status" -eq 0 ]
+    next=$(jq -r '.users[0].proxy_password' "$USERS_JSON")
+    [[ "$output" != *"$password"* ]]
+    [[ "$output" == *"https://alice:$next@192.0.2.10:443?sni=proxy.example.test"* ]]
+    [ "$(cat "$CLIENTS_DIR/alice/http_config.txt")" = "https://alice:$next@proxy.example.test:443" ]
 }
 
 @test "create_user applies interactive custom proxy password everywhere" {
