@@ -543,6 +543,7 @@ get_user_info() {
             fi
             echo -e "  ${MAGENTA}HTTP URI:${NC}"
             echo "    $http_uri"
+            show_https_sni_link "$http_uri"
             echo ""
 
             # QR for SOCKS5 URI
@@ -1356,6 +1357,7 @@ show_proxy_credentials() {
 
     local http_authority
     http_authority=$(proxy_authority "$http_scheme" "$proxy_host" "${FT_HTTPS_PROXY_PORT:-${FT_HTTP_PLAIN_PORT:-8118}}")
+    local http_uri="${http_scheme}://${username}:${proxy_password}@${http_authority}"
     # Display credentials
     echo ""
     echo "═══════════════════════════════════════════════════════"
@@ -1380,7 +1382,8 @@ show_proxy_credentials() {
     echo "HTTP Proxy:"
     echo "  Host:     ${proxy_host}"
     echo "  Port:     ${FT_HTTPS_PROXY_PORT:-${FT_HTTP_PLAIN_PORT:-8118}}"
-    echo "  URI:      ${http_scheme}://${username}:${proxy_password}@${http_authority}"
+    echo "  URI:      $http_uri"
+    show_https_sni_link "$http_uri"
     echo ""
     echo "─────────────────────────────────────────────────────"
     echo "Usage Examples:"
@@ -1477,6 +1480,7 @@ reset_proxy_password() (
 
     local http_authority
     http_authority=$(proxy_authority "$http_scheme" "$proxy_host" "${FT_HTTPS_PROXY_PORT:-${FT_HTTP_PLAIN_PORT:-8118}}")
+    local http_uri="${http_scheme}://${username}:${new_password}@${http_authority}"
     echo ""
     echo "═══════════════════════════════════════════════════════"
     echo "  PROXY PASSWORD RESET SUCCESSFUL ($mode_label)"
@@ -1490,7 +1494,8 @@ reset_proxy_password() (
         echo ""
     fi
     [[ -z ${FT_SOCKS_TLS_PORT-1080}${FT_SOCKS_PLAIN_PORT-} ]] || echo "SOCKS5: ${socks_scheme}://${username}:${new_password}@${proxy_host}:${FT_SOCKS_TLS_PORT:-${FT_SOCKS_PLAIN_PORT:-1080}}"
-    echo "HTTP:   ${http_scheme}://${username}:${new_password}@${http_authority}"
+    echo "HTTP:   $http_uri"
+    show_https_sni_link "$http_uri"
     echo ""
     echo "NOTE: Proxy config files updated in /opt/familytraffic/data/clients/$username/"
     echo "═══════════════════════════════════════════════════════"
@@ -1544,6 +1549,29 @@ load_proxy_endpoint() {
 proxy_authority() {
     local host=$2 port=$3
     printf '%s:%s\n' "$host" "$port"
+}
+
+# Only display this client-specific form beside an existing HTTPS credential.
+# SERVER_IP can be the NAT egress address. Pin one unambiguous DNS destination.
+show_https_sni_link() {
+    local uri=$1 endpoint=${1##*@} domain port answer ip
+    [[ $uri == https://*@* && $uri != *@*@* ]] || return 0
+    domain=${endpoint%:*}
+    port=${endpoint##*:}
+    local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [[ ${#domain} -le 253 && $domain =~ ^($label\.)+$label$ && ! ${domain##*.} =~ ^[0-9]+$ ]] || return 0
+
+    local -a resolver=()
+    if [[ ${FT_MANAGED_DNS:-0} == 1 ]]; then resolver=(@127.0.0.1); fi
+    answer=$(dig -r +noall +answer +time=2 +tries=1 -q "$domain" -t A "${resolver[@]}" 2>/dev/null) || return 0
+    ip=$(awk '$4 == "A" {print $5}' <<< "$answer")
+    is_server_ipv4 "$ip" || return 0
+    # Split DNS can return a private, link-local or carrier NAT address.
+    case $ip in
+        10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|192.168.*|169.254.*) return 0 ;;
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+    esac
+    printf 'HTTPS (outbound-proxy, IPv4 + SNI): %s@%s:%s?sni=%s\n' "${uri%@*}" "$ip" "$port" "$domain"
 }
 
 proxy_client_address() {
@@ -2787,6 +2815,7 @@ create_user() (
                 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
                 [[ -n "$socks5_uri" ]] && echo "SOCKS5: $socks5_uri"
                 [[ -n "$http_uri" ]] && echo "HTTP:   $http_uri"
+                show_https_sni_link "$http_uri"
 
                 # v5.35: Display no-TLS proxy URIs if available
                 if [[ -f "${user_dir}/socks5_notls_config.txt" ]]; then
@@ -3303,7 +3332,7 @@ if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
     export -f export_bash_config
     export -f export_git_config
     export -f export_all_proxy_configs
-    export -f proxy_authority
+    export -f proxy_authority show_https_sni_link
     export -f get_server_ip resolve_server_ipv4 get_server_public_ip is_server_ipv4 validate_ip load_proxy_endpoint proxy_client_address
     export -f log_info
     export -f log_success
